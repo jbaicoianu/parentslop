@@ -93,9 +93,11 @@ class PsMeals extends HTMLElement {
       list = menus.map((m) => {
         const past = m.eventDate && m.eventDate < today;
         const date = m.eventDate ? new Date(m.eventDate + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }) : "";
+        // Progress is about the must-haves; the rest are optional ideas.
         const status = !m.itemCount ? "Nothing on the menu yet"
-          : m.claimedCount === m.itemCount ? "Everything's covered \u{1F389}"
-          : `${m.claimedCount} of ${m.itemCount} covered`;
+          : m.requiredCount
+            ? (m.requiredCoveredCount === m.requiredCount ? "Must-haves covered \u{1F389}" : `${m.requiredCoveredCount} of ${m.requiredCount} must-haves covered`)
+            : m.claimedCount ? `${m.claimedCount} ${m.claimedCount === 1 ? "thing" : "things"} coming` : "Nobody's signed up yet";
         return `<button class="shared-card ${past ? "past" : ""}" data-action="shared-open" data-id="${esc(m.id)}">
           <span class="shared-card-emoji">${emojiFor(m.title)}</span>
           <span class="shared-card-text">

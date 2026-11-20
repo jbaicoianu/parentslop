@@ -168,6 +168,16 @@ async function run(base) {
   const pies = (await req(`${H}/items`, { method: "POST", ...P, body: { name: "Pies", category: "desserts", wanted: 2 } })).json;
   assert(pies.wanted === 2 && !pies.covered, "an item can need a set number of people");
   assert((await req(`${H}/items`, { method: "POST", ...P, body: { name: "x", wanted: 99 } })).status === 400, "wanted is capped");
+
+  // Must-haves vs. optional ideas
+  const reqIds = st.items.filter((i) => i.required).map((i) => i.id); // (the turkey was renamed earlier, so match by id)
+  assert(reqIds.length === 2 && reqIds.includes(turkey.id) && reqIds.includes(gravy.id), "template: only turkey and gravy are must-haves");
+  const extra = (await req(`${H}/items`, { method: "POST", ...P, body: { name: "Extra stuffing", required: true } })).json;
+  assert(extra.required === true, "an item can be added as a must-have");
+  assert((await req(`${G}/items/${extra.id}`, { method: "PUT", cookie: guest, body: { required: false } })).json.required === false, "anyone can turn must-have off (or on) like other edits");
+  await req(`${H}/items/${extra.id}`, { method: "DELETE", ...P });
+  const lst = (await req("/api/shared-menus", P)).json[0];
+  assert(lst.requiredCount === 2 && typeof lst.requiredCoveredCount === "number", "menu list counts must-haves");
   assert((await req(`${H}/items`, { method: "POST", ...P, body: { name: "x", wanted: "lots" } })).status === 400, "wanted must be a number");
   await req(`${G}/items/${pies.id}/claims`, { method: "POST", cookie: guest });
   const join2 = await req(`/api/m/${token}/join`, { method: "POST", body: { name: "Pat" } });

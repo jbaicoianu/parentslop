@@ -169,6 +169,15 @@
     .sub { display: block; margin-top: 2px; font-size: 0.84rem; color: var(--muted); }
     .sub .who { color: var(--c); font-weight: 700; }
     .sub .needs { color: var(--faint); }
+    .sub .must { color: var(--warm-text); font-weight: 700; }
+    .entry.must .ring { border-color: var(--warm); }
+    .entry.idea .name { color: var(--faint); font-weight: 500; }
+    .entry.idea .sub { color: var(--faint); }
+    .entry.idea .ring { border-color: #3d3849; }
+    .entry.idea .line:hover .name { color: var(--muted); }
+    .check-row { display: flex; gap: 10px; align-items: center; font-size: 0.9rem; color: var(--muted); cursor: pointer; }
+    .check-row input { width: 18px; height: 18px; accent-color: var(--warm); }
+    .check-row b { color: var(--text); font-weight: 600; }
     .sub .ok { color: var(--good); font-weight: 600; }
 
     .details { padding: 0 2px 16px 48px; display: flex; flex-direction: column; gap: 12px; }
@@ -364,7 +373,7 @@
     // Keep typed-but-unsent text (and focus) across re-renders triggered by live updates.
     _saveDrafts() {
       const sr = this.shadowRoot;
-      for (const el of sr.querySelectorAll("[data-draft]")) this._drafts[el.dataset.draft] = el.value;
+      for (const el of sr.querySelectorAll("[data-draft]")) this._drafts[el.dataset.draft] = el.type === "checkbox" ? el.checked : el.value;
       const a = sr.activeElement;
       this._focus = a && a.dataset?.draft ? { key: a.dataset.draft, start: a.selectionStart, end: a.selectionEnd } : null;
     }
@@ -373,7 +382,8 @@
       const sr = this.shadowRoot;
       for (const el of sr.querySelectorAll("[data-draft]")) {
         const v = this._drafts[el.dataset.draft];
-        if (v !== undefined) el.value = v;
+        if (v === undefined) continue;
+        if (el.type === "checkbox") el.checked = !!v; else el.value = v;
       }
       if (this._focus) {
         const el = sr.querySelector(`[data-draft="${CSS.escape(this._focus.key)}"]`);
@@ -389,7 +399,7 @@
       for (const k of keys) {
         delete this._drafts[k];
         const el = this.shadowRoot.querySelector(`[data-draft="${CSS.escape(k)}"]`);
-        if (el && el.tagName !== "SELECT") el.value = "";
+        if (el && el.tagName !== "SELECT" && el.type !== "checkbox") el.value = "";
       }
     }
 
@@ -531,27 +541,36 @@
 
     _renderSummary() {
       const items = this._state.items;
-      const total = items.length;
+      const req = items.filter((i) => i.required);
+      const reqCovered = req.filter((i) => this._covered(i)).length;
+      const reqReady = req.filter((i) => this._ready(i)).length;
+      const coming = items.filter((i) => i.claims.length).length;
       const ready = items.filter((i) => this._ready(i)).length;
-      const covered = items.filter((i) => this._covered(i)).length;
-      const needed = total - covered;
-      const pct = (n) => `${((n / total) * 100).toFixed(1)}%`;
+      const pct = (n) => `${((n / req.length) * 100).toFixed(1)}%`;
       const mine = items.filter((i) => this._isMine(i));
       const mineReady = mine.filter((i) => this._myClaim(i).done).length;
+
+      const parts = [];
+      if (req.length) {
+        parts.push(reqCovered === req.length
+          ? `<b>All the must-haves are covered</b> \u{1F389}`
+          : `<b>${reqCovered} of ${req.length}</b> must-haves covered`);
+      }
+      parts.push(coming ? `${req.length ? "" : "<b>"}${coming} ${coming === 1 ? "thing" : "things"} coming${req.length ? "" : "</b>"}` : "Nobody has signed up for anything yet");
+      if (ready) parts.push(`${ready} ready`);
+
       // One hint about the circles, instead of a button on every row.
       let mineLine = "";
       if (mine.length) {
         mineLine = `<div class="summary-mine">You're bringing ${mine.length}${mineReady === mine.length
           ? ", all ready \u{1F389}"
           : ". Tap the circle when each one is ready."}</div>`;
-      } else if (this._state.me && needed) {
+      } else if (this._state.me && items.some((i) => this._stateOf(i) === "open")) {
         mineLine = `<div class="summary-mine">Tap the circle next to anything you can bring.</div>`;
       }
       return `<section>
-        <div class="bar" aria-hidden="true"><span class="b-ready" style="width:${pct(ready)}"></span><span class="b-claimed" style="width:${pct(covered - ready)}"></span></div>
-        <div class="summary-text">${needed
-          ? `<b>${covered} of ${total}</b> covered`
-          : `<b>Everything's covered</b> \u{1F389}`}${ready ? ` · ${ready} ready` : ""}</div>
+        ${req.length ? `<div class="bar" aria-hidden="true"><span class="b-ready" style="width:${pct(reqReady)}"></span><span class="b-claimed" style="width:${pct(reqCovered - reqReady)}"></span></div>` : ""}
+        <div class="summary-text">${parts.join(" \u00B7 ")}</div>
         ${mineLine}
       </section>`;
     }
@@ -570,7 +589,9 @@
     _renderList() {
       const s = this._state;
       if (!s.items.length) return `<div class="empty">Nothing on the menu yet.${s.me ? " Add the first thing above." : ""}</div>`;
-      return `<ul class="list">${s.items.map((i) => this._renderItem(i)).join("")}</ul>`;
+      const rank = (i) => (i.claims.length ? 0 : i.required ? 1 : 2);
+      const ordered = s.items.map((item, n) => [item, n]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([item]) => item);
+      return `<ul class="list">${ordered.map((i) => this._renderItem(i)).join("")}</ul>`;
     }
 
     // "You, Alex ✓ and Sam", each name in their color (you first; ✓ = their part is ready).
@@ -620,12 +641,16 @@
         const allReady = this._ready(item);
         sub = `${allReady ? `<span class="ok">Ready</span> · ` : ""}${this._peopleOn(item, { ticks: !allReady })} · <span class="needs">${count}</span>`;
       }
+      // Must-haves nobody (or not enough people) has taken yet say so; unclaimed extras are greyed-out ideas.
+      const must = item.required && !this._covered(item);
+      const idea = !item.required && !item.claims.length;
+      if (must) sub = [`<span class="must">Must-have</span>`, sub].filter(Boolean).join(" \u00B7 ");
       const extras = [];
       if (n) extras.push(`\u{1F4AC} ${n}`);
       if (item.notes && !open) extras.push("\u{1F4DD} note");
       sub = [sub, ...extras].filter(Boolean).join(" · ");
 
-      return `<li class="entry ${st}">
+      return `<li class="entry ${st}${must ? " must" : ""}${idea ? " idea" : ""}">
         <div class="line">
           ${mark}
           <button class="text" data-act="toggle-details" data-id="${id}" aria-expanded="${open}">
@@ -652,6 +677,8 @@
           <label class="who-select">How many people can bring it?
             <select name="wanted" data-draft="edit-wanted-${id}">${this._wantedOptions(this._wanted(item))}</select>
           </label>
+          <label class="check-row"><input type="checkbox" name="required" data-draft="edit-req-${id}" ${item.required ? "checked" : ""} />
+            <span><b>Must-have</b> (someone needs to bring this; otherwise it's just an idea)</span></label>
           <textarea name="notes" data-draft="edit-notes-${id}" rows="2" maxlength="1000" placeholder="Notes: how much, recipe link, gluten-free…">${esc(item.notes)}</textarea>
           <div class="row"><button class="btn btn-warm" type="submit">Save</button><button class="btn" type="button" data-act="cancel-edit">Cancel</button></div>
         </form></div>`;
@@ -804,7 +831,7 @@
         }
         case "edit-item":
           this._editingItem = id;
-          this._clearDrafts(`edit-name-${id}`, `edit-wanted-${id}`, `edit-notes-${id}`);
+          this._clearDrafts(`edit-name-${id}`, `edit-wanted-${id}`, `edit-req-${id}`, `edit-notes-${id}`);
           this.render();
           this._focusDraft(`edit-name-${id}`);
           break;
@@ -933,7 +960,7 @@
             break;
           }
           await this._do("POST", "/items", { name, category: guessCourse(name) }, {
-            optimistic: () => s.items.push({ id: `tmp-${Date.now()}`, name, category: "other", notes: "", wanted: 1, claims: [], addedBy: s.me, createdAt: new Date().toISOString() }),
+            optimistic: () => s.items.push({ id: `tmp-${Date.now()}`, name, category: "other", notes: "", wanted: 1, required: false, claims: [], addedBy: s.me, createdAt: new Date().toISOString() }),
           });
           this._focusDraft("add-name");
           break;
@@ -942,9 +969,9 @@
           const id = form.dataset.id;
           const name = val("name");
           if (!name) return;
-          const body = { name, wanted: Number(val("wanted") || 1), notes: String(fd.get("notes") || "").trim() };
+          const body = { name, wanted: Number(val("wanted") || 1), required: fd.get("required") === "on", notes: String(fd.get("notes") || "").trim() };
           this._editingItem = null;
-          this._clearDrafts(`edit-name-${id}`, `edit-wanted-${id}`, `edit-notes-${id}`);
+          this._clearDrafts(`edit-name-${id}`, `edit-wanted-${id}`, `edit-req-${id}`, `edit-notes-${id}`);
           const item = this._item(id);
           await this._do("PUT", `/items/${encodeURIComponent(id)}`, body, { optimistic: () => { if (item) Object.assign(item, body); } });
           break;
