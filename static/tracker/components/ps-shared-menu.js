@@ -134,14 +134,6 @@
     /* Join */
     .join { border-radius: 18px; padding: 18px; background: rgba(245, 158, 11, 0.10); }
 
-    /* Summary */
-    .bar { height: 8px; border-radius: 999px; background: var(--field); overflow: hidden; display: flex; }
-    .bar span { display: block; height: 100%; transition: width 0.4s ease; }
-    .bar .b-ready { background: var(--good); }
-    .bar .b-claimed { background: var(--warm); }
-    .summary-text { margin-top: 10px; font-size: 0.95rem; color: var(--muted); }
-    .summary-text b { color: var(--text); }
-    .summary-mine { margin-top: 4px; font-size: 0.9rem; color: var(--muted); }
 
     /* "What are you bringing?" */
     /* Stays at the top of the screen while you scroll the list (until the list ends). */
@@ -447,7 +439,6 @@
       return `<div class="wrap">
         ${this._renderHero(me)}
         ${!s.host && !me ? this._renderJoin() : ""}
-        ${s.items.length ? this._renderSummary() : ""}
         <div>
           ${me ? this._renderAdd() : ""}
           ${this._renderList()}
@@ -559,42 +550,6 @@
           <input type="text" name="name" data-draft="join-name" maxlength="40" placeholder="Your name" autocomplete="given-name" required />
           <button class="btn btn-warm" type="submit">Join</button>
         </form>
-      </section>`;
-    }
-
-    _renderSummary() {
-      const items = this._state.items;
-      const req = items.filter((i) => i.required);
-      const reqCovered = req.filter((i) => this._covered(i)).length;
-      const reqReady = req.filter((i) => this._ready(i)).length;
-      const coming = items.filter((i) => i.claims.length).length;
-      const ready = items.filter((i) => this._ready(i)).length;
-      const pct = (n) => `${((n / req.length) * 100).toFixed(1)}%`;
-      const mine = items.filter((i) => this._isMine(i));
-      const mineReady = mine.filter((i) => this._myClaim(i).done).length;
-
-      const parts = [];
-      if (req.length) {
-        parts.push(reqCovered === req.length
-          ? `<b>All the must-haves are covered</b> \u{1F389}`
-          : `<b>${reqCovered} of ${req.length}</b> must-haves covered`);
-      }
-      parts.push(coming ? `${req.length ? "" : "<b>"}${coming} ${coming === 1 ? "thing" : "things"} coming${req.length ? "" : "</b>"}` : "Nobody has signed up for anything yet");
-      if (ready) parts.push(`${ready} ready`);
-
-      // One hint about the circles, instead of a button on every row.
-      let mineLine = "";
-      if (mine.length) {
-        mineLine = `<div class="summary-mine">You're bringing ${mine.length}${mineReady === mine.length
-          ? ", all ready \u{1F389}"
-          : ". Tap the circle when each one is ready."}</div>`;
-      } else if (this._state.me && items.some((i) => this._stateOf(i) === "open")) {
-        mineLine = `<div class="summary-mine">Tap the circle next to anything you can bring.</div>`;
-      }
-      return `<section>
-        ${req.length ? `<div class="bar" aria-hidden="true"><span class="b-ready" style="width:${pct(reqReady)}"></span><span class="b-claimed" style="width:${pct(reqCovered - reqReady)}"></span></div>` : ""}
-        <div class="summary-text">${parts.join(" \u00B7 ")}</div>
-        ${mineLine}
       </section>`;
     }
 
