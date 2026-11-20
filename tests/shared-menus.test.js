@@ -274,6 +274,28 @@ async function run(base) {
   assert(meName((await req(`${M}/state`, P)).json) === "Parent", "names are per menu");
   await req(`/api/shared-menus/${other2.json.id}`, { method: "DELETE", ...P });
 
+  console.log("\n-- removing people --");
+  const T2 = `/api/m/${token2}`;
+  const spareJoin = await req(`${T2}/join`, { method: "POST", body: { name: "Spare" } });
+  const spare = firstCookie(spareJoin);
+  const spareId = spareJoin.json.me;
+  const dish = (await req(`/api/shared-menus/${menuId}/items`, { method: "POST", ...P, body: { name: "Spare dish" } })).json;
+  await req(`${T2}/items/${dish.id}/claims`, { method: "POST", cookie: spare });
+  await req(`${T2}/comments`, { method: "POST", cookie: spare, body: { body: "test message" } });
+  const PM = `/api/shared-menus/${menuId}/participants`;
+  assert((await req(`${PM}/${spareId}`, { method: "DELETE", cookie: kid.cookie })).status === 403, "kids can't remove people");
+  assert((await req(`${T2}/participants/${spareId}`, { method: "DELETE", cookie: guest })).status === 403, "guests can't remove people");
+  const meNow = (await req(`/api/shared-menus/${menuId}/state`, P)).json.me;
+  assert((await req(`${PM}/${meNow}`, { method: "DELETE", ...P })).status === 400, "you can't remove yourself");
+  assert((await req(`${PM}/nobody`, { method: "DELETE", ...P })).status === 404, "removing someone not on the menu is a 404");
+  const removed = await req(`${PM}/${spareId}`, { method: "DELETE", ...P });
+  assert(removed.status === 200 && !removed.json.participants.some((p) => p.id === spareId), "a parent removes a leftover guest");
+  const afterDish = removed.json.items.find((i) => i.id === dish.id);
+  assert(afterDish && afterDish.claims.length === 0, "their sign-ups go with them (the dish is needed again)");
+  assert(!removed.json.comments.some((c) => c.participantId === spareId), "their messages go with them");
+  assert((await req(`${T2}/state`, { cookie: spare })).json.me === null, "the removed guest's page is back to 'join'");
+  await req(`/api/shared-menus/${menuId}/items/${dish.id}`, { method: "DELETE", ...P });
+
   console.log("\n-- delete menu --");
   assert((await req(`/api/shared-menus/${menuId}`, { method: "DELETE", cookie: kid.cookie })).status === 403, "kids can't delete menus");
   assert((await req(`/api/shared-menus/${menuId}`, { method: "DELETE", ...P })).status === 200, "parent deletes the menu");

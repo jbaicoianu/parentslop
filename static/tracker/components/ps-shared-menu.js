@@ -100,6 +100,9 @@
     .hero-opts { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.2); display: flex; flex-direction: column;
                  gap: 8px; font-size: 0.85rem; }
     .hero-opts .opt { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+    .hero-opts .person-opt { align-items: center; }
+    .hero-opts .pl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .hero-opts .about { opacity: 0.75; font-size: 0.8rem; }
     .hero input[type=text], .hero input[type=date], .hero textarea { background: rgba(0,0,0,0.28); border-color: rgba(255,255,255,0.25); color: #fff8ee; }
     .hero input::placeholder, .hero textarea::placeholder { color: rgba(255,248,238,0.6); }
     .hero .btn { background: rgba(0,0,0,0.25); border-color: rgba(255,255,255,0.3); color: #fff8ee; }
@@ -233,6 +236,7 @@
       this._editingMenu = false;
       this._renaming = false;
       this._linkOpts = false;
+      this._peopleOpen = false; // parents' list of people on the menu (with Remove)
       this._drafts = {};
       this._toast = null;
       this._suggestions = [];
@@ -491,6 +495,7 @@
       if (host && me) {
         links.push(`<button class="link" data-act="edit-menu">Edit details</button>`);
         links.push(`<button class="link" data-act="rename">Your name here: ${esc(me.name)}</button>`);
+        if (canManage) links.push(`<button class="link" data-act="toggle-people">People (${participants.length})</button>`);
         if (canManage && menu.shareEnabled) links.push(`<button class="link" data-act="toggle-link-opts">Link options</button>`);
       }
       if (!host && me) links.push(`<button class="link" data-act="rename">Not ${esc(me.name)}? Change name</button>`);
@@ -501,6 +506,20 @@
              <div class="opt"><span>Sent it to the wrong person? Get a new link (the old one stops working)</span><button class="link" data-act="regen-link">New link</button></div>
            </div>`
         : "";
+
+      // Parents can take people off the menu (e.g. leftover test guests).
+      let peopleList = "";
+      if (this._peopleOpen && canManage) {
+        const bringing = (pid) => this._state.items.filter((i) => i.claims.some((c) => c.participantId === pid)).length;
+        peopleList = `<div class="hero-opts">${participants.map((p) => {
+          const n = bringing(p.id);
+          const about = [p.kind === "member" ? "family" : "guest", n ? `bringing ${n}` : ""].filter(Boolean).join(" · ");
+          return `<div class="opt person-opt">
+            <span class="pl">${this._avatar(p, "sm")}<span>${esc(p.name)}${p.id === this._state.me ? " (you)" : ""} <span class="about">${esc(about)}</span></span></span>
+            ${p.id === this._state.me ? "" : `<button class="link" data-act="remove-person" data-pid="${esc(p.id)}">Remove</button>`}
+          </div>`;
+        }).join("")}</div>`;
+      }
 
       let rename = "";
       if (this._renaming && me) {
@@ -526,6 +545,7 @@
         ${people}
         ${invite}
         ${links.length ? `<div class="hero-links">${links.join("")}</div>` : ""}
+        ${peopleList}
         ${opts}
         ${rename}
       </section>`;
@@ -874,6 +894,21 @@
           navigator.share({ title: s.menu.title, text: `Help plan ${s.menu.title}! Sign up to bring something:`, url: this._shareUrl() }).catch(() => {});
           break;
         case "toggle-link-opts": this._linkOpts = !this._linkOpts; this.render(); break;
+        case "toggle-people": this._peopleOpen = !this._peopleOpen; this.render(); break;
+        case "remove-person": {
+          const p = this._person(el.dataset.pid);
+          if (!p || !confirm(`Remove ${p.name} from this menu? Anything they signed up for will need someone again, and their messages are deleted.`)) return;
+          const pid = p.id;
+          this._do("DELETE", `/participants/${encodeURIComponent(pid)}`, undefined, {
+            optimistic: () => {
+              s.participants = s.participants.filter((x) => x.id !== pid);
+              s.comments = s.comments.filter((c) => c.participantId !== pid);
+              for (const i of s.items) i.claims = i.claims.filter((c) => c.participantId !== pid);
+            },
+            okMessage: `${p.name} removed`,
+          });
+          break;
+        }
         case "share-off":
           if (!confirm("Turn off the invite link? People outside your family won't be able to open the menu until you turn it back on.")) return;
           this._linkOpts = false;
