@@ -141,7 +141,10 @@
     .summary-mine { margin-top: 4px; font-size: 0.9rem; color: var(--muted); }
 
     /* "What are you bringing?" */
-    .bring-form { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 2px; border-bottom: 1.5px solid var(--hair); }
+    /* Stays at the top of the screen while you scroll the list (until the list ends). */
+    .bring-form { display: flex; align-items: center; gap: 10px; padding: 4px 8px 4px 6px; margin: 0 -4px; border-bottom: 1.5px solid var(--hair);
+                  position: sticky; top: 0; z-index: 5; background: rgba(13, 11, 19, 0.92);
+                  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
     .bring-form:focus-within { border-bottom-color: var(--warm); }
     .bring-form .plus { width: 34px; flex: none; text-align: center; font-size: 1.5rem; color: var(--warm); font-weight: 300; }
     .bring-form input { flex: 1; background: none; border: none; padding: 12px 0; font-size: 1.05rem; }
