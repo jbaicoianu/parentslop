@@ -102,6 +102,22 @@ async function run(base) {
   assert(page.status === 200 && html.includes("ps-shared-menu"), "guest page served at /m/<token>");
   assert(page.headers.get("referrer-policy") === "no-referrer" && /noindex/.test(page.headers.get("x-robots-tag") || ""), "guest page keeps the token out of referrers and search");
 
+  // Link previews (chat apps read these without running JavaScript)
+  const meta = (h, key) => (h.match(new RegExp(`<meta (?:property|name)="${key}" content="([^"]*)"`)) || [])[1];
+  assert(meta(html, "og:title") === "Thanksgiving dinner" && /<title>Thanksgiving dinner · Shared menu<\/title>/.test(html), "preview title is the menu's title");
+  assert(/^Thursday, November 26 · Parent invited you to help plan the menu\. Pick something to bring!$/.test(meta(html, "og:description")), "preview description: date and who's inviting");
+  assert(/^https?:\/\/[^/]+\/og\/menu-thanksgiving\.jpg$/.test(meta(html, "og:image")) && meta(html, "twitter:card") === "summary_large_image", "preview image: absolute URL to the Thanksgiving card");
+  assert(meta(html, "og:url").endsWith(`/m/${token}`), "preview URL is the share link");
+  const card = await fetch(meta(html, "og:image").replace(/^https?:\/\/[^/]+/, BASE));
+  assert(card.status === 200 && card.headers.get("content-type") === "image/jpeg", "preview card image is served");
+  const generic = await (await fetch(`${BASE}/m/not-a-real-token-xxxxxxxx`)).text();
+  assert(meta(generic, "og:title") === "Shared menu" && /doesn(&#39;|')t work/.test(meta(generic, "og:description")), "a dead link gets a generic preview");
+  const tricky = (await req("/api/shared-menus", { method: "POST", ...P, body: { title: `Pizza "night"<script>alert(1)</script>` } })).json;
+  const trickyHtml = await (await fetch(`${BASE}${tricky.sharePath}`)).text();
+  assert(!trickyHtml.includes("<script>alert(1)") && meta(trickyHtml, "og:title") === "Pizza &quot;night&quot;&lt;script&gt;alert(1)&lt;/script&gt;", "menu titles are escaped in preview tags");
+  assert(meta(trickyHtml, "og:image").endsWith("/og/menu-pizza.jpg"), "preview card follows the occasion");
+  await req(`/api/shared-menus/${tricky.id}`, { method: "DELETE", ...P });
+
   console.log("\n-- guests --");
   const G = `/api/m/${token}`;
   let g = await req(`${G}/state`);
@@ -230,6 +246,7 @@ async function run(base) {
   assert((await req(`${G}`, { method: "DELETE", cookie: guest })).status === 403, "guests can't delete the menu");
   const upd = await req(`/api/shared-menus/${menuId}`, { method: "PUT", ...P, body: { notes: "Bring chairs" } });
   assert(upd.json.menu.notes === "Bring chairs", "host edits notes");
+  assert(!(await (await fetch(`${BASE}/m/${token}`)).text()).includes("Bring chairs"), "notes (which can hold an address) stay out of link previews");
 
   // A logged-in family member who follows the link is a host there too.
   const viaLink = (await req(`${G}/state`, P)).json;

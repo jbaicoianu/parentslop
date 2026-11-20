@@ -2699,18 +2699,12 @@ app.delete("/api/meal-log/:id", requireFamilyAuth, async (req, res) => {
 projectsModule.registerProjects({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, requireAdmin });
 
 // --- Shared menus (family + guests via secret link) -----------------------------
-sharedMenusModule.registerSharedMenus({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, getSession, rateLimit });
+// Also serves the guest page at /m/<token>, with link-preview (Open Graph) tags for that menu.
+sharedMenusModule.registerSharedMenus({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, getSession, rateLimit,
+  sharePagePath: path.join(__dirname, "static", "shared-menu.html") });
 
 // --- Screen time (allowances enforced by the agent on the family computer) -------
 screentimeModule.registerScreentime({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, requireAdmin, rateLimit });
-
-// The page guests open from a shared link. The token stays out of Referer headers and search engines.
-app.get("/m/:token", (req, res) => {
-  res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("X-Robots-Tag", "noindex, nofollow");
-  res.setHeader("Cache-Control", "no-store");
-  res.sendFile(path.join(__dirname, "static", "shared-menu.html"));
-});
 
 const SYNC_SECRET = process.env.SYNC_SECRET || null;
 const SYNC_PEERS = (process.env.SYNC_PEERS || "").split(",").map(s => s.trim()).filter(Boolean);
