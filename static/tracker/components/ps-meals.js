@@ -3,7 +3,7 @@ class PsMeals extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._view = "today"; // today | week | menu
+    this._view = "today"; // today | week | menu | shared (kept in the URL hash, see _applyHash)
     this._weekOffset = 0; // 0 = current week
     this._showAddForm = false;
     this._editingOptionId = null;
@@ -15,7 +15,9 @@ class PsMeals extends HTMLElement {
     this._sharedOpenId = null; // shared menu being viewed
     this._sharedEl = null; // persistent <ps-shared-menu> so live updates and drafts survive re-renders
     this._showNewShared = false;
+    this._cameFromList = false; // opened a shared menu from the list (so "Back" can use browser history)
     this._unsubs = [];
+    this._onHash = () => this._applyHash();
   }
 
   connectedCallback() {
@@ -25,6 +27,52 @@ class PsMeals extends HTMLElement {
       eventBus.on("user:changed", () => this.render()),
       eventBus.on("shared-menus:changed", () => { if (this._view === "shared" && !this._sharedOpenId) this._loadSharedMenus(); }),
     );
+    window.addEventListener("hashchange", this._onHash);
+    this._unsubs.push(() => window.removeEventListener("hashchange", this._onHash));
+    this._applyHash();
+    this.render();
+  }
+
+  // ---- routing ----
+  // Sub-tabs and the open shared menu live in the URL hash, so refreshing keeps your place and the
+  // browser's back/forward buttons move between them:
+  //   #meals (Today), #meals/week, #meals/menu, #meals/shared, #meals/shared/<menu id>
+  _go(route) {
+    this._navigating = true;
+    const hash = route && route !== "today" ? `meals/${route}` : "meals";
+    if (location.hash.replace(/^#/, "") === hash) this._applyHash();
+    else location.hash = hash;
+  }
+
+  // Swap the current URL without adding a history entry (e.g. leaving a menu that was opened by URL).
+  _replace(route) {
+    history.replaceState(history.state, "", `#meals/${route}`);
+    this._applyHash();
+  }
+
+  _applyHash() {
+    const hash = location.hash.replace(/^#/, "");
+    if (hash !== "meals" && !hash.startsWith("meals/")) return;
+    const parts = hash.split("/");
+    const tab = ["week", "menu", "shared"].includes(parts[1]) ? parts[1] : "today";
+    const menuId = tab === "shared" && parts[2] ? decodeURIComponent(parts[2]) : null;
+    if (tab !== this._view) {
+      this._showAddForm = false;
+      this._editingOptionId = null;
+      this._pendingImageDataUrl = null;
+      this._selectedMealForPlacement = null;
+    }
+    // Opened from the list inside Meals (so "Back" can go back in history), or straight from a URL.
+    this._cameFromList = !!menuId && ((this._navigating && this._view === "shared" && !this._sharedOpenId)
+      || (this._sharedOpenId === menuId && this._cameFromList));
+    this._navigating = false;
+    this._view = tab;
+    if (menuId !== this._sharedOpenId) {
+      this._sharedOpenId = menuId;
+      this._showNewShared = false;
+      if (!menuId) { this._sharedEl?.remove(); this._sharedEl = null; }
+    }
+    if (tab === "shared" && !menuId) this._loadSharedMenus();
     this.render();
   }
 
@@ -48,12 +96,6 @@ class PsMeals extends HTMLElement {
       const ymd = `${y}-11-${String(day).padStart(2, "0")}`;
       if (ymd >= today) return ymd;
     }
-  }
-
-  _openSharedMenu(id) {
-    this._sharedOpenId = id;
-    this._showNewShared = false;
-    this.render();
   }
 
   _renderShared() {
@@ -129,12 +171,8 @@ class PsMeals extends HTMLElement {
     if (slot) {
       if (!this._sharedEl) {
         this._sharedEl = document.createElement("ps-shared-menu");
-        this._sharedEl.addEventListener("menu-deleted", () => {
-          this._sharedOpenId = null;
-          this._sharedEl = null;
-          this._loadSharedMenus();
-          this.render();
-        });
+        // The menu is gone: swap its URL for the list's, so "back" doesn't lead to a deleted menu.
+        this._sharedEl.addEventListener("menu-deleted", () => this._replace("shared"));
       }
       if (this._sharedEl.getAttribute("menu-id") !== this._sharedOpenId) this._sharedEl.setAttribute("menu-id", this._sharedOpenId);
       this._sharedEl.suggestions = trackerStore.mealOptions.data.filter(o => !o.archived).map(o => o.name);
@@ -142,13 +180,10 @@ class PsMeals extends HTMLElement {
     }
 
     sr.querySelectorAll("[data-action='shared-back']").forEach(b => b.addEventListener("click", () => {
-      this._sharedOpenId = null;
-      this._sharedEl?.remove();
-      this._sharedEl = null;
-      this._loadSharedMenus();
-      this.render();
+      if (this._cameFromList) history.back();
+      else this._replace("shared");
     }));
-    sr.querySelectorAll("[data-action='shared-open']").forEach(b => b.addEventListener("click", () => this._openSharedMenu(b.dataset.id)));
+    sr.querySelectorAll("[data-action='shared-open']").forEach(b => b.addEventListener("click", () => this._go(`shared/${encodeURIComponent(b.dataset.id)}`)));
     sr.querySelectorAll("[data-action='shared-new']").forEach(b => b.addEventListener("click", () => { this._showNewShared = true; this.render(); }));
     sr.querySelectorAll("[data-action='shared-cancel-new']").forEach(b => b.addEventListener("click", () => { this._showNewShared = false; this.render(); }));
     sr.querySelectorAll("[data-action='shared-create']").forEach(b => b.addEventListener("click", async () => {
@@ -166,7 +201,7 @@ class PsMeals extends HTMLElement {
           }),
         });
         this._sharedMenus = null;
-        this._openSharedMenu(menu.id);
+        this._go(`shared/${encodeURIComponent(menu.id)}`);
       } catch (e) {
         b.disabled = false;
         alert(e.message || "Couldn't create the menu");
@@ -808,24 +843,8 @@ class PsMeals extends HTMLElement {
 
     // Tab switching
     sr.querySelectorAll(".tab").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const wasShared = this._view === "shared";
-        this._view = btn.dataset.tab;
-        this._showAddForm = false;
-        this._editingOptionId = null;
-        this._pendingImageDataUrl = null;
-        this._selectedMealForPlacement = null;
-        if (this._view === "shared" && !wasShared) {
-          this._loadSharedMenus();
-        } else if (this._view === "shared") {
-          // Re-tapping "Shared" while a menu is open goes back to the list.
-          this._sharedOpenId = null;
-          this._sharedEl?.remove();
-          this._sharedEl = null;
-          this._loadSharedMenus();
-        }
-        this.render();
-      });
+      // Re-tapping "Shared" while a menu is open goes back to the list.
+      btn.addEventListener("click", () => this._go(btn.dataset.tab));
     });
 
     this._attachShared();

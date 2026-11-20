@@ -962,6 +962,10 @@
         if (hash.startsWith('projects/')) {
           return { view: 'projects', adminTab: null };
         }
+        // ...and so does Meals (meals/week, meals/shared, meals/shared/<menu id>)
+        if (hash.startsWith('meals/')) {
+          return { view: 'meals', adminTab: null };
+        }
         if (VALID_VIEWS.includes(hash)) {
           return { view: hash, adminTab: null };
         }
