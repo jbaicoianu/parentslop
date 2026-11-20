@@ -7,16 +7,7 @@
 // Optional property `suggestions` (array of strings) feeds the "What are you bringing?" autocomplete.
 // Fires "menu-deleted" (bubbles, composed) after a parent deletes the menu.
 (() => {
-  const COURSES = {
-    appetizers: { icon: "\u{1F9C0}", label: "Appetizers", one: "an appetizer" },
-    mains: { icon: "\u{1F357}", label: "Main dishes", one: "a main dish" },
-    sides: { icon: "\u{1F954}", label: "Sides", one: "a side" },
-    desserts: { icon: "\u{1F967}", label: "Desserts", one: "a dessert" },
-    drinks: { icon: "\u{1F377}", label: "Drinks", one: "a drink" },
-    other: { icon: "\u{1F9FA}", label: "Everything else", one: "something" },
-  };
-
-  // Best guess at a dish's course from its name, so people don't have to pick one.
+  // Dishes are filed under a course (stored, not shown) guessed from their name.
   const GUESSES = [
     ["desserts", /\b(pies?|cakes?|cookies?|brownies?|desserts?|ice cream|pudding|tarts?|cobbler|crisp|crumble|cheesecake|whipped|cupcakes?|fudge|candy|chocolate|sweets?|macarons?|donuts?)\b/i],
     ["drinks", /\b(wine|beers?|cider|juice|soda|water|coffee|tea|cocktails?|punch|champagne|prosecco|lemonade|drinks?|bourbon|whiske?y|sparkling|kombucha|eggnog|seltzer)\b/i],
@@ -157,9 +148,6 @@
     .bring-form .btn-warm { padding: 8px 16px; border-radius: 999px; }
 
     /* The list */
-    .course { margin-top: 26px; }
-    .course-title { display: flex; align-items: baseline; gap: 8px; margin: 0 0 2px; font-size: 1rem; font-weight: 800; }
-    .course-title .count { color: var(--faint); font-weight: 600; font-size: 0.85rem; }
     ul.list { list-style: none; margin: 0; padding: 0; }
     .entry { border-bottom: 1px solid var(--hair); }
     .line { display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 8px 2px; }
@@ -182,14 +170,6 @@
     .sub .who { color: var(--c); font-weight: 700; }
     .sub .needs { color: var(--faint); }
     .sub .ok { color: var(--good); font-weight: 600; }
-    .bring { appearance: none; background: none; border: none; color: var(--warm-text); font-weight: 700; font-size: 0.9rem; cursor: pointer;
-             padding: 10px 4px; white-space: nowrap; }
-    .bring:hover { color: var(--warm); }
-    .add-line { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 4px 2px; }
-    .add-line .plus { width: 34px; flex: none; text-align: center; font-size: 1.3rem; color: var(--faint); }
-    .add-line .link { color: var(--faint); font-weight: 500; font-size: 0.92rem; }
-    .add-line .link:hover { color: var(--warm-text); }
-    .add-line form { flex: 1; }
 
     .details { padding: 0 2px 16px 48px; display: flex; flex-direction: column; gap: 12px; }
     .details-notes { white-space: pre-wrap; font-size: 0.92rem; overflow-wrap: anywhere; color: var(--text); }
@@ -240,7 +220,6 @@
       this._editingItem = null;
       this._editingMenu = false;
       this._renaming = false;
-      this._addingIn = null; // course with its "+ Add ..." box open
       this._linkOpts = false;
       this._drafts = {};
       this._toast = null;
@@ -375,7 +354,6 @@
     _canDeleteItem(item) { return !!this._state.me && (this._state.host || item.addedBy === this._state.me); }
     _canDeleteComment(c) { return !!this._state.me && (this._state.host || c.participantId === this._state.me); }
     _commentsFor(itemId) { return this._state.comments.filter((c) => (c.itemId || null) === (itemId || null)); }
-    _courseOf(item) { return COURSES[item.category] ? item.category : "other"; }
     _shareUrl() { return location.origin + this._state.menu.sharePath; }
 
     _avatar(p, size = "") {
@@ -454,8 +432,8 @@
         ${!s.host && !me ? this._renderJoin() : ""}
         ${s.items.length ? this._renderSummary() : ""}
         <div>
-          ${me ? this._renderBring() : ""}
-          ${this._renderCourses()}
+          ${me ? this._renderAdd() : ""}
+          ${this._renderList()}
         </div>
         ${this._renderChat()}
         ${s.canManage ? `<div class="center"><button class="link quiet" data-act="delete-menu">Delete this menu</button></div>` : ""}
@@ -560,11 +538,14 @@
       const pct = (n) => `${((n / total) * 100).toFixed(1)}%`;
       const mine = items.filter((i) => this._isMine(i));
       const mineReady = mine.filter((i) => this._myClaim(i).done).length;
+      // One hint about the circles, instead of a button on every row.
       let mineLine = "";
       if (mine.length) {
-        mineLine = `<div class="summary-mine">You're bringing <b>${mine.length}</b> ${mine.length === 1 ? "thing" : "things"}${mineReady === mine.length
+        mineLine = `<div class="summary-mine">You're bringing ${mine.length}${mineReady === mine.length
           ? ", all ready \u{1F389}"
-          : `. Tap the circle next to each one when it's ready.`}</div>`;
+          : ". Tap the circle when each one is ready."}</div>`;
+      } else if (this._state.me && needed) {
+        mineLine = `<div class="summary-mine">Tap the circle next to anything you can bring.</div>`;
       }
       return `<section>
         <div class="bar" aria-hidden="true"><span class="b-ready" style="width:${pct(ready)}"></span><span class="b-claimed" style="width:${pct(covered - ready)}"></span></div>
@@ -575,41 +556,21 @@
       </section>`;
     }
 
-    _renderBring() {
+    _renderAdd() {
       const list = this._suggestions.length
         ? `<datalist id="sm-suggestions">${this._suggestions.map((n) => `<option value="${esc(n)}"></option>`).join("")}</datalist>` : "";
-      return `<form class="bring-form" data-form="bring">
+      return `<form class="bring-form" data-form="add">
         <span class="plus" aria-hidden="true">+</span>
-        <input type="text" name="name" data-draft="bring-name" maxlength="120" placeholder="What are you bringing?" aria-label="What are you bringing?" ${list ? `list="sm-suggestions"` : ""} />
+        <input type="text" name="name" data-draft="add-name" maxlength="120" placeholder="Add something to the menu\u2026" aria-label="Add something to the menu" ${list ? `list="sm-suggestions"` : ""} />
         <button class="btn btn-warm" type="submit">Add</button>
         ${list}
       </form>`;
     }
 
-    _renderCourses() {
+    _renderList() {
       const s = this._state;
-      if (!s.items.length && !s.me) return `<div class="empty">Nothing on the menu yet.</div>`;
-      // Show courses that have something, plus all of them on an empty menu so there's somewhere to start.
-      const courses = Object.keys(COURSES).filter((c) => !s.items.length || s.items.some((i) => this._courseOf(i) === c) || this._addingIn === c);
-      return courses.map((c) => {
-        const info = COURSES[c];
-        const items = s.items.filter((i) => this._courseOf(i) === c);
-        let add = "";
-        if (s.me && this._addingIn === c) {
-          add = `<div class="add-line"><span class="plus" aria-hidden="true">+</span>
-            <form class="row" data-form="add-needed" data-course="${c}">
-              <input type="text" name="name" data-draft="need-${c}" maxlength="120" placeholder="${esc(`Add ${info.one}…`)}" />
-              <button class="btn" type="submit">Add</button>
-            </form></div>`;
-        } else if (s.me) {
-          add = `<div class="add-line"><span class="plus" aria-hidden="true">+</span><button class="link" data-act="add-in" data-course="${c}">Add ${esc(info.one)}</button></div>`;
-        }
-        return `<section class="course">
-          <h3 class="course-title"><span aria-hidden="true">${info.icon}</span>${esc(info.label)}${items.length ? `<span class="count">${items.length}</span>` : ""}</h3>
-          ${items.length ? `<ul class="list">${items.map((i) => this._renderItem(i)).join("")}</ul>` : ""}
-          ${add}
-        </section>`;
-      }).join("");
+      if (!s.items.length) return `<div class="empty">Nothing on the menu yet.${s.me ? " Add the first thing above." : ""}</div>`;
+      return `<ul class="list">${s.items.map((i) => this._renderItem(i)).join("")}</ul>`;
     }
 
     // "You, Alex ✓ and Sam", each name in their color (you first; ✓ = their part is ready).
@@ -664,7 +625,6 @@
       if (item.notes && !open) extras.push("\u{1F4DD} note");
       sub = [sub, ...extras].filter(Boolean).join(" · ");
 
-      const cta = st === "open" ? `<button class="bring" data-act="claim" data-id="${id}">${multi ? "Count me in" : "I'll bring it"}</button>` : "";
       return `<li class="entry ${st}">
         <div class="line">
           ${mark}
@@ -672,7 +632,6 @@
             <span class="name">${esc(item.name)}</span>
             ${sub ? `<span class="sub">${sub}</span>` : ""}
           </button>
-          ${cta}
         </div>
         ${open ? this._renderDetails(item) : ""}
       </li>`;
@@ -690,12 +649,9 @@
       if (this._editingItem === item.id) {
         return `<div class="details"><form class="stack-form" data-form="edit-item" data-id="${id}">
           <input type="text" name="name" data-draft="edit-name-${id}" maxlength="120" value="${esc(item.name)}" required />
-          <div class="row">
-            <select name="category" data-draft="edit-cat-${id}" aria-label="Course">
-              ${Object.entries(COURSES).map(([k, v]) => `<option value="${k}" ${k === this._courseOf(item) ? "selected" : ""}>${v.icon} ${esc(v.label)}</option>`).join("")}
-            </select>
-            <select name="wanted" data-draft="edit-wanted-${id}" aria-label="How many people can bring it?">${this._wantedOptions(this._wanted(item))}</select>
-          </div>
+          <label class="who-select">How many people can bring it?
+            <select name="wanted" data-draft="edit-wanted-${id}">${this._wantedOptions(this._wanted(item))}</select>
+          </label>
           <textarea name="notes" data-draft="edit-notes-${id}" rows="2" maxlength="1000" placeholder="Notes: how much, recipe link, gluten-free…">${esc(item.notes)}</textarea>
           <div class="row"><button class="btn btn-warm" type="submit">Save</button><button class="btn" type="button" data-act="cancel-edit">Cancel</button></div>
         </form></div>`;
@@ -704,6 +660,9 @@
       const multi = this._isMulti(item);
       const actions = [];
       if (s.me) {
+        if (this._stateOf(item) === "open") {
+          actions.push(`<button class="btn btn-warm" data-act="claim" data-id="${id}">${multi ? "Count me in" : "I'll bring it"}</button>`);
+        }
         if (mine) {
           actions.push(`<button class="link" data-act="toggle-ready" data-id="${id}">${mine.done ? "Not ready after all" : multi ? "✓ My part is ready" : "✓ Mark as ready"}</button>`);
           actions.push(`<button class="link quiet" data-act="unclaim" data-id="${id}">I can't bring it anymore</button>`);
@@ -845,7 +804,7 @@
         }
         case "edit-item":
           this._editingItem = id;
-          this._clearDrafts(`edit-name-${id}`, `edit-cat-${id}`, `edit-wanted-${id}`, `edit-notes-${id}`);
+          this._clearDrafts(`edit-name-${id}`, `edit-wanted-${id}`, `edit-notes-${id}`);
           this.render();
           this._focusDraft(`edit-name-${id}`);
           break;
@@ -860,11 +819,6 @@
         case "delete-comment":
           if (!confirm("Delete this message?")) return;
           this._do("DELETE", `/comments/${encodeURIComponent(id)}`, undefined, { optimistic: () => { s.comments = s.comments.filter((c) => c.id !== id); } });
-          break;
-        case "add-in":
-          this._addingIn = el.dataset.course;
-          this.render();
-          this._focusDraft(`need-${el.dataset.course}`);
           break;
         case "edit-menu":
           this._editingMenu = true;
@@ -939,7 +893,6 @@
       }
       if (e.key === "Escape") {
         if (this._editingItem) { this._editingItem = null; this.render(); }
-        else if (this._addingIn) { this._addingIn = null; this.render(); }
       }
     }
 
@@ -956,7 +909,7 @@
           try {
             this._state = await this._api("POST", "/join", { name });
             this._clearDrafts("join-name");
-            this._showToast(`Welcome, ${name}! Tap “I'll bring it” on anything you can bring`, true);
+            this._showToast(`Welcome, ${name}! Tap the circle next to anything you can bring`, true);
           } catch (err) { this._showToast(err.message); }
           break;
         }
@@ -969,42 +922,29 @@
           await this._do("PUT", "/me", { name }, { optimistic: () => { if (me) me.name = name; } });
           break;
         }
-        case "bring": {
-          // "I'm bringing X": sign up if it's already on the menu with room for you, otherwise add it as yours.
+        case "add": {
           const name = val("name");
-          if (!name) return this._focusDraft("bring-name");
-          this._clearDrafts("bring-name");
-          form.querySelector("[name=name]").value = "";
-          const existing = s.items.find((i) => i.name.trim().toLowerCase() === name.toLowerCase() && !this._isMine(i) && !this._full(i));
+          if (!name) return this._focusDraft("add-name");
+          this._clearDrafts("add-name");
+          const existing = s.items.find((i) => i.name.trim().toLowerCase() === name.toLowerCase());
           if (existing) {
-            if (await this._signUp(existing)) this._showToast(`Thanks! You're bringing ${existing.name}`, true);
-          } else {
-            const category = guessCourse(name);
-            await this._do("POST", "/items", { name, category, claimedBy: s.me }, {
-              optimistic: () => s.items.push({ id: `tmp-${Date.now()}`, name, category, notes: "", wanted: 1, claims: [{ participantId: s.me, done: false }], addedBy: s.me, createdAt: new Date().toISOString() }),
-              okMessage: `Added to ${COURSES[category].label}. Thanks!`,
-            });
+            this._openItem = existing.id;
+            this._showToast(`${existing.name} is already on the menu`, true);
+            break;
           }
-          break;
-        }
-        case "add-needed": {
-          const course = form.dataset.course;
-          const name = val("name");
-          if (!name) { this._addingIn = null; this.render(); return; }
-          this._clearDrafts(`need-${course}`);
-          this._addingIn = null;
-          await this._do("POST", "/items", { name, category: course }, {
-            optimistic: () => s.items.push({ id: `tmp-${Date.now()}`, name, category: course, notes: "", wanted: 1, claims: [], addedBy: s.me, createdAt: new Date().toISOString() }),
+          await this._do("POST", "/items", { name, category: guessCourse(name) }, {
+            optimistic: () => s.items.push({ id: `tmp-${Date.now()}`, name, category: "other", notes: "", wanted: 1, claims: [], addedBy: s.me, createdAt: new Date().toISOString() }),
           });
+          this._focusDraft("add-name");
           break;
         }
         case "edit-item": {
           const id = form.dataset.id;
           const name = val("name");
           if (!name) return;
-          const body = { name, category: val("category"), wanted: Number(val("wanted") || 1), notes: String(fd.get("notes") || "").trim() };
+          const body = { name, wanted: Number(val("wanted") || 1), notes: String(fd.get("notes") || "").trim() };
           this._editingItem = null;
-          this._clearDrafts(`edit-name-${id}`, `edit-cat-${id}`, `edit-wanted-${id}`, `edit-notes-${id}`);
+          this._clearDrafts(`edit-name-${id}`, `edit-wanted-${id}`, `edit-notes-${id}`);
           const item = this._item(id);
           await this._do("PUT", `/items/${encodeURIComponent(id)}`, body, { optimistic: () => { if (item) Object.assign(item, body); } });
           break;
