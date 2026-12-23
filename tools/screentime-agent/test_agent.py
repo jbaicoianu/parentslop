@@ -5,17 +5,16 @@ Drives Agent with a fake clock, a fake logind/desktop (FakeSystem) and a fake Pa
 that keeps per-computer running totals the way the real one does.
 """
 
-import array
 import importlib.machinery
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import types
 import unittest
 import urllib.error
-import wave
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -702,20 +701,26 @@ class UpdateTest(unittest.TestCase):
 
 
 class MediaTest(unittest.TestCase):
-    def test_sounds_are_valid_and_get_louder(self):
+    def test_every_level_has_its_bird(self):
         with tempfile.TemporaryDirectory() as d:
             media = pst.Media(os.path.join(d, "media"))
+            os.mkdir(media.path)
+            open(os.path.join(media.path, "info.wav"), "w").close()
             media.make_sounds()
-            loudness = {}
             for level in pst.LEVELS:
                 self.assertEqual(os.stat(media.sound(level)).st_mode & 0o777, 0o644, "the kids can read it")
-                with wave.open(media.sound(level)) as w:
-                    self.assertLess(w.getnframes() / w.getframerate(), 5)
-                    v = array.array("h", w.readframes(w.getnframes()))
-                self.assertLess(max(map(abs, v)), 32000, f"{level} clips")
-                loudness[level] = (sum(x * x for x in v) / len(v)) ** 0.5
-            order = [loudness[x] for x in ("info", "soon", "urgent", "final", "over1", "over2", "over3")]
-            self.assertEqual(order, sorted(order))
+                with open(media.sound(level), "rb") as f, open(os.path.join(HERE, "sounds", f"{level}.ogg"), "rb") as src:
+                    data = f.read()
+                    self.assertEqual(data, src.read(), "run sounds/embed.py")
+                self.assertTrue(data.startswith(b"OggS"))
+                rate = struct.unpack("<I", data[40:44])[0]
+                samples = struct.unpack("<q", data[data.rindex(b"OggS") + 6:][:8])[0]
+                self.assertLess(samples / rate, 6)
+            self.assertFalse(os.path.exists(os.path.join(media.path, "info.wav")), "the old beeps are gone")
+            self.assertEqual(len(set(pst.BIRDS.values())), len(pst.LEVELS))
+
+    def test_it_fits_in_an_update(self):
+        self.assertLess(os.path.getsize(os.path.join(HERE, "parentslop-screentime")), pst.Updater.MAX_BYTES * 0.75)
 
     def test_icons_are_valid_svg(self):
         with tempfile.TemporaryDirectory() as d:
