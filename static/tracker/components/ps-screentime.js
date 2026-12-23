@@ -2,11 +2,6 @@
 // Kids see their own time left and their week. Parents see every kid: time left, who's on which computer,
 // quick bonus buttons, settings, and the Computers list (add one to get its install command).
 // Data: /api/screentime/state, refreshed on the "screentime:changed" SSE event.
-// What they can say they're doing on a break. Speeds live in lib/screentime.js (ACTIVITIES).
-const BREAK_ACTIVITIES = [
-  ["outside", "\u{1F333} Outside"], ["reading", "\u{1F4D6} Reading"], ["making", "\u{1F3A8} Making something"],
-  ["chores", "\u{1F9F9} Chores"], ["other", "\u{1F9E9} Something else"], ["screen", "\u{1F4FA} TV / other screen"],
-];
 
 class PsScreentime extends HTMLElement {
   constructor() {
@@ -83,9 +78,6 @@ class PsScreentime extends HTMLElement {
     } else if (act === "undo") {
       await this._api(`/api/screentime/adjustments/${id}`, "DELETE");
       this._load();
-    } else if (act === "activity") {
-      await this._api(`/api/screentime/members/${id}/activity`, "POST", { activity: el.dataset.activity });
-      this._load();
     } else if (act === "end-break") {
       await this._api(`/api/screentime/members/${id}/end-break`, "POST", {});
       this._load();
@@ -121,7 +113,9 @@ class PsScreentime extends HTMLElement {
         warnMinutes: v("warnMinutes").split(/[ ,]+/).filter(Boolean).map(Number),
         graceMinutes: Math.round(Number(v("graceMinutes") || 0)),
         mode: v("mode"),
-        ...Object.fromEntries(["turnMinutes", "rechargeFast", "rechargeNormal", "rechargeSlow"].map((n) => [n, Math.round(Number(v(n) || 0))])),
+        turnMinutes: Math.round(Number(v("turnMinutes") || 0)),
+        // One break length for now; the server can also vary it by what they do on the break (ACTIVITIES).
+        ...Object.fromEntries(["rechargeFast", "rechargeNormal", "rechargeSlow"].map((n) => [n, Math.round(Number(v("breakMinutes") || 0))])),
       };
       if (await this._api(`/api/screentime/members/${f.dataset.id}`, "PUT", body)) {
         this._open.delete(f.dataset.id);
@@ -214,16 +208,11 @@ class PsScreentime extends HTMLElement {
     const id = this._esc(p.id);
     const pct = Math.min(100, (t.remainingSeconds / t.fullSeconds) * 100);
     const full = t.remainingSeconds >= t.fullSeconds;
-    const speed = { fast: "recharging fast", normal: "recharging", slow: "recharging slowly" }[t.speed];
-    const text = t.onBreak ? `<b>On a break</b> until about ${this._clock(t.fullAt)} <span class="muted">(${speed})</span>`
-      : `<b>${this._dur(t.remainingSeconds)}</b> left in this turn${full ? "" : ` <span class="muted">(full again about ${this._clock(t.fullAt)} if resting)</span>`}`;
-    const pick = full ? "" : `<div class="row wrap acts">${BREAK_ACTIVITIES.map(([key, label]) =>
-      `<button data-act="activity" data-id="${id}" data-activity="${key}" class="${t.activity === key ? "picked" : ""}" aria-pressed="${t.activity === key}">${label}</button>`).join("")}</div>
-      ${t.activity ? "" : `<p class="small muted">Say what you're doing instead: outside, reading, making things and chores recharge fastest.</p>`}`;
+    const text = t.onBreak ? `<b>On a break</b> until about ${this._clock(t.fullAt)}`
+      : `<b>${this._dur(t.remainingSeconds)}</b> left in this turn${full ? "" : ` <span class="muted">(a full turn again about ${this._clock(t.fullAt)} if off the computer until then)</span>`}`;
     return `<div class="turn">
-      <div class="row between small"><span>${text}</span>${this._data.isAdmin && !full ? `<button class="link" data-act="end-break" data-id="${id}">Recharge now</button>` : ""}</div>
+      <div class="row between small"><span>${text}</span>${this._data.isAdmin && !full ? `<button class="link" data-act="end-break" data-id="${id}">${t.onBreak ? "End break" : "Give a full turn"}</button>` : ""}</div>
       <div class="meter thin"><div class="fill ${t.onBreak ? "charging" : "turnfill"}" style="width:${pct.toFixed(1)}%"></div></div>
-      ${pick}
     </div>`;
   }
 
@@ -262,9 +251,7 @@ class PsScreentime extends HTMLElement {
         <label>Warn at (minutes left)<input name="warnMinutes" value="${this._esc(s.warnMinutes.join(", "))}" placeholder="15, 5, 1"></label>
         <label>When time runs out<select name="mode"><option value="nag" ${s.mode === "nag" ? "selected" : ""}>Remind them (no logout)</option><option value="logout" ${s.mode === "logout" ? "selected" : ""}>Log them out</option></select></label>
         <label>Longest turn before a break (min, 0 = no turns)<input name="turnMinutes" type="number" min="0" max="720" value="${s.turnMinutes}"></label>
-        <label>Full recharge: outside, reading, making, chores (min)<input name="rechargeFast" type="number" min="0" max="720" value="${s.rechargeFast}"></label>
-        <label>Full recharge: something else (min)<input name="rechargeNormal" type="number" min="0" max="720" value="${s.rechargeNormal}"></label>
-        <label>Full recharge: TV, or didn't say (min)<input name="rechargeSlow" type="number" min="0" max="720" value="${s.rechargeSlow}"></label>
+        <label>Break after a full turn (min)<input name="breakMinutes" type="number" min="0" max="720" value="${s.rechargeNormal}"></label>
         <label>Grace before logout (min)<input name="graceMinutes" type="number" min="0" max="30" value="${s.graceMinutes}"></label>
       </div>
       <p class="small muted">The computer login is their Linux username on the family computer. "Remind them" shows a reminder every few minutes while they keep playing. "Log them out" gives them the grace period to save their work, then logs them out and keeps them out until they have time again. Days off come from Admin › School.</p>
@@ -404,9 +391,6 @@ class PsScreentime extends HTMLElement {
         .meter.thin { height: 6px; }
         .fill.turnfill { background: var(--accent-strong); }
         .fill.charging { background: #fbbf24; }
-        .acts { margin-top: 8px; }
-        .acts button { font-size: 0.8rem; padding: 6px 10px; }
-        .acts .picked { background: var(--accent-soft); border-color: var(--accent-strong); color: var(--accent); }
         .plus { color: #7ee2a0; }
         .minus { color: #ff9aab; }
         .badge { display: inline-block; font-size: 0.74rem; padding: 2px 8px; border-radius: 999px; margin-top: 2px; }

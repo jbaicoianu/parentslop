@@ -376,7 +376,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.notes, [])
         self.assertEqual(self.sys.enabled, ["en"])
         self.assertEqual(self.card_titles(), ["Hi En! You have 20 minutes", "minutes left", "minutes left!", "Last minute!",
-                                              "Time to recharge!", "Battery empty"])
+                                              "Time for a break!", "Break time"])
         cards = [c for _, c, _ in self.sys.cards]
         self.assertAlmostEqual(cards[1]["battery"], 0.75, delta=0.01)
         self.assertEqual(cards[1]["number"], "15")
@@ -483,7 +483,7 @@ class AgentTest(unittest.TestCase):
         self.run_for(6 * 60)
         self.assertEqual(self.titles()[-1], "5 minutes left!")
         self.run_for(5 * 60)
-        self.assertEqual(self.titles()[-1], "Time to recharge!")
+        self.assertEqual(self.titles()[-1], "Time for a break!")
         self.assertFalse([n for n in self.sys.notes if "Sam" in n[1] + n[2]], "never point at a sibling")
         self.assertEqual(self.agent.state["states"]["en"], "over")
         # Recharged: the server hands out a full turn again.
@@ -499,7 +499,7 @@ class AgentTest(unittest.TestCase):
         self.run_for(70 + 125)
         self.assertEqual(self.sys.terminated, ["en"])
         self.assertEqual(self.pam("en"), 1)
-        self.assertIn("recharging", self.agent.state["message"]["en"])
+        self.assertIn("break isn't over", self.agent.state["message"]["en"])
         self.api.people["en"]["turn"] = self.turn(full=3600)
         self.run_for(65)
         self.assertEqual(self.pam("en"), 0, "back in once recharged")
@@ -721,7 +721,7 @@ class MediaTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             media = pst.Media(d)
             for level in pst.LEVELS:
-                for kind, minutes in (("timer", 45), ("timer", 120), ("battery", 0), ("charged", 0), ("stop", 0), ("bonus", 0)):
+                for kind, minutes in (("timer", 45), ("timer", 120), ("break", 0), ("clock", 0), ("stop", 0), ("bonus", 0)):
                     ET.parse(media.icon(kind, level, minutes))
 
     def test_a_missing_media_folder_falls_back(self):

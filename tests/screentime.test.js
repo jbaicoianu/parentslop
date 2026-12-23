@@ -194,7 +194,7 @@ async function run(base) {
   assert(Math.abs(turn.remainingSeconds - 1800) <= 2 && !turn.onBreak, "playing drains the turn");
   r = await req(R, { method: "POST", token, body: { date: wd, usage: { kiddo: 600 + 3700 } } });
   turn = member(r).turn;
-  assert(turn.remainingSeconds === 0 && turn.onBreak && mins(turn) === 120, "empty means a break; saying nothing recharges slowly");
+  assert(turn.remainingSeconds === 0 && turn.onBreak && mins(turn) === 60, "empty means a break, as long as the turn if they say nothing");
   assert(turn.upNext === "Sib", "the other kid is up next");
   assert((await act(kid2.cookie, "outside")).status === 403, "can't set a sibling's activity");
   assert((await act(kid.cookie, "constructor")).status === 400, "unknown activity refused");

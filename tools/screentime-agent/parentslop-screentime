@@ -11,8 +11,8 @@ Runs as root (systemd unit parentslop-screentime.service):
     minutes). What happens at zero is the kid's mode, set in ParentSlop:
       nag      a reminder every few minutes (nag_every) while they keep playing; never logged out or blocked
       logout   a grace countdown (e.g. 2 minutes), then they're logged out (loginctl terminate-user)
-  * Time also comes in turns (e.g. an hour, then a break while it recharges, so siblings swap). The server
-    keeps track of the charge; here a turn that's used up counts as "out of time" until it's recharged.
+  * Time also comes in turns (e.g. an hour, then a break, so siblings swap). The server
+    keeps track of them; here a turn that's used up counts as "out of time" until the break is over.
   * Notifications are made for gaming (checked against GNOME Shell 46's messageTray.js): GNOME never gives a
     banner keyboard focus by itself (only if the pointer moves onto it, a click, or Super+N). They're sent
     as critical, because GNOME holds back normal ones while a fullscreen window is focused, and we close
@@ -24,7 +24,8 @@ Runs as root (systemd unit parentslop-screentime.service):
   * They're drawn as big coloured cards by a small GNOME Shell extension (EXTENSION_JS) that this program
     installs and turns on for the kids; GNOME loads it at their next login. If it isn't there or doesn't
     answer, they get a normal desktop notification. Other programs' sound is turned down while ours plays.
-  * Wording: always about their own battery, calm and factual. Never name whose turn is next: the computer
+  * Wording: plain, calm and literally true (screen time, turn, break; no metaphors like a battery, which a
+    literal-minded kid will take apart). Never name whose turn is next: the computer
     is the impartial one here, and a sibling must not look like the reason that time ended.
   * It writes the result to a state file that the PAM check (`pam-check`, run by pam_exec) reads to stop
     a kid with no time left from logging back in.
@@ -69,7 +70,7 @@ import urllib.error
 import urllib.request
 import wave
 
-VERSION = "4"
+VERSION = "5"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # generated sounds and icons, readable by the kids
@@ -102,9 +103,9 @@ NO_TIME_MESSAGE = "No screen time left today. Ask a parent if you need more."
 
 # Reminders after time ran out: the first, the second, and every later one. See "Wording" at the top.
 NAGS_TURN = [
-    ("Time to recharge!", "Your battery is empty. Going outside, reading or making something recharges it fastest."),
-    ("Battery empty", "Save and log out so it can start recharging."),
-    ("Still empty", "It can't recharge while you're on the computer. Save and log out."),
+    ("Time for a break!", "This turn is used up. Your break starts when you're off the computer. Save and log out."),
+    ("Break time", "Your break only counts while you're off the computer. Save and log out."),
+    ("Still break time", "Your break only counts while you're off the computer. Save and log out."),
 ]
 NAGS_DAY = [
     ("That's all for today!", "Your screen time is used up. Save and log out."),
@@ -473,7 +474,7 @@ def synth(notes):
 
 
 def icon_svg(kind, level, minutes=0):
-    """timer = a dial with the minutes left; battery (empty), charged, stop and bonus are symbols."""
+    """timer = a dial with the minutes left; break, clock, stop and bonus are symbols."""
     colour = LEVELS[level][1]
     white = 'fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"'
     if kind == "timer":
@@ -486,8 +487,8 @@ def icon_svg(kind, level, minutes=0):
                f'font-size="{54 if len(text) < 3 else 38}" text-anchor="middle" fill="#fff">{text}</text>')
     else:
         art = {
-            "battery": (f'<path {white} d="M28 44H92V84H28ZM101 57V71"/><path fill="#fff" d="M37 53H44V75H37Z"/>'),
-            "charged": f'<path {white} d="M28 44H92V84H28ZM101 57V71"/><path fill="#fff" d="M37 53H83V75H37Z"/>',
+            "break": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "17" + chr(34))} d="M48 42V86M80 42V86"/>',
+            "clock": f'<path {white} d="M64 28A36 36 0 1 1 63.9 28ZM64 43V65L78 74"/>',
             "stop": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "15" + chr(34))} d="M64 32V70M64 95V95.1"/>',
             "bonus": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "15" + chr(34))} d="M64 36V92M36 64H92"/>',
         }[kind]
@@ -1191,12 +1192,12 @@ class Agent:
             self.state[key][login] = value
             self.dirty = True
 
-    def _notify(self, login, title, body, level, kind="timer", minutes=0, replace=True, battery=None, countdown=None):
+    def _notify(self, login, title, body, level, kind="timer", minutes=0, replace=True, bar=None, countdown=None):
         self.welcome.pop(login, None)  # this says it already
         if self.conf["sounds"]:
             self.sys.play(login, level)
         self._set("countdown", login, None)
-        if self.conf["cards"] and self._card(login, title, body, level, kind, minutes, battery, countdown):
+        if self.conf["cards"] and self._card(login, title, body, level, kind, minutes, bar, countdown):
             return
         rid = self.state["notify_id"].get(login) if replace else None
         emoji, _, longer = LEVELS[level]
@@ -1208,12 +1209,12 @@ class Agent:
             if self.conf["banner_seconds"]:
                 self._set("close_at", login, [nid, self.clock() + self.conf["banner_seconds"] * longer])
 
-    def _card(self, login, title, body, level, kind="timer", minutes=0, battery=None, countdown=None):
+    def _card(self, login, title, body, level, kind="timer", minutes=0, bar=None, countdown=None):
         card = {**CARDS[level], "title": title, "body": body}
         if kind == "timer":
             card["number"] = str(minutes)
-        if battery is not None:
-            card["battery"] = round(max(0.0, min(1.0, battery)), 3)
+        if bar is not None:  # how much of the turn is left ("battery" is what the installed extension calls it)
+            card["battery"] = round(max(0.0, min(1.0, bar)), 3)
         if countdown:
             card["countdown"] = int(countdown)
         if not self.sys.show_card(login, card, kind):
@@ -1235,13 +1236,13 @@ class Agent:
         else:
             body = "of screen time left today."
         full = (info.get("turn") or {}).get("fullSeconds") if turn is not None and turn < day else None
-        battery = rem / (full or 3600)
-        if self.conf["cards"] and self._card(login, title, body, "bonus", "charged", battery=battery):
+        left = rem / (full or 3600)
+        if self.conf["cards"] and self._card(login, title, body, "bonus", "clock", bar=left):
             if self.conf["sounds"]:
                 self.sys.play(login, "bonus")
             del self.welcome[login]
         elif not self.conf["cards"] or waited >= WELCOME_GIVE_UP:
-            self._notify(login, title, body, "bonus", "charged", battery=battery)
+            self._notify(login, title, body, "bonus", "clock", bar=left)
 
     def _hide_countdown(self, login):
         if self.state["countdown"].get(login) is not None:
@@ -1288,11 +1289,11 @@ class Agent:
                 title = "Last minute!" if level == "final" else "minutes left" + ("!" if level == "urgent" else "")
                 full = (info.get("turn") or {}).get("fullSeconds") if by_turn else None
                 self._notify(login, title, {
-                    "info": "Then your battery needs to recharge." if by_turn else "That's all your screen time for today.",
+                    "info": "Then it's time for a break." if by_turn else "That's all your screen time for today.",
                     "soon": "Look for a good place to stop.",
                     "urgent": "Start wrapping up and save.",
                     "final": "Save now.",
-                }[level], level, minutes=minutes, battery=rem / (full or 3600), countdown=rem if level == "final" else None)
+                }[level], level, minutes=minutes, bar=rem / (full or 3600), countdown=rem if level == "final" else None)
                 warned = crossed
             self._set("warned", login, sorted(warned, reverse=True) or None)
             if login in self.welcome:
@@ -1305,7 +1306,7 @@ class Agent:
             self._nag(login, playing, by_turn, now)
             return
         self._set("blocked", login, True)
-        self._set("message", login, "Your turn is used up and still recharging. Take a break first." if by_turn else None)
+        self._set("message", login, "This turn is used up and your break isn't over yet." if by_turn else None)
         grace_ends = st["grace_ends"].get(login)
         if not logged_in:
             self._set("states", login, "blocked")
@@ -1354,7 +1355,7 @@ class Agent:
         self._set("nags", login, n)
         level = f"over{min(n, 3)}"
         title, body = (NAGS_TURN if by_turn else NAGS_DAY)[min(n, 3) - 1]
-        self._notify(login, title, body, level, "battery" if by_turn else "stop")
+        self._notify(login, title, body, level, "break" if by_turn else "stop")
 
     def _logout(self, login, now):
         self.sys.terminate(login)
@@ -1440,8 +1441,8 @@ def main(argv):
         body = "This is only a test."
         samples = {"info": ("minutes left", body, "timer", 45, 0.75), "soon": ("minutes left", body, "timer", 15, 0.25),
                    "urgent": ("minutes left!", body, "timer", 5, 0.08), "final": ("Last minute!", body, "timer", 1, 0.02),
-                   "over1": (*NAGS_TURN[0], "battery", 0, None), "over2": (*NAGS_TURN[1], "battery", 0, None),
-                   "over3": (*NAGS_TURN[2], "battery", 0, None), "bonus": ("You have 1 hour", body, "charged", 0, 1)}
+                   "over1": (*NAGS_TURN[0], "break", 0, None), "over2": (*NAGS_TURN[1], "break", 0, None),
+                   "over3": (*NAGS_TURN[2], "break", 0, None), "bonus": ("You have 1 hour", body, "clock", 0, 1)}
         want = argv[3] if len(argv) > 3 else "info"
         if want != "all" and want not in samples:
             print(f"levels: {' '.join(samples)} all")
@@ -1450,9 +1451,9 @@ def main(argv):
         system.media.make_sounds()
         agent = Agent(conf, system, None, state_path=os.devnull)
         for level in samples if want == "all" else [want]:
-            title, text, kind, minutes, battery = samples[level]
+            title, text, kind, minutes, bar = samples[level]
             agent.state["notify_id"].pop(login, None)
-            card = conf["cards"] and agent._card(login, title, text, level, kind, minutes, battery, 60 if level == "final" else None)
+            card = conf["cards"] and agent._card(login, title, text, level, kind, minutes, bar, 60 if level == "final" else None)
             nid = None if card else system.notify(login, f"{LEVELS[level][0]} {title}", text, level=level, kind=kind, minutes=minutes)
             if not card and not nid:
                 print("failed (is that user logged in to a desktop?)")
