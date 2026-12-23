@@ -49,6 +49,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   systemctl daemon-reload
   rm -f "$CONF"
   rm -rf "$STATE_DIR"
+  rm -rf /usr/share/gnome-shell/extensions/screentime@parentslop.com
   groupdel "$GROUP" 2>/dev/null || true
   echo "Uninstalled."
   exit 0

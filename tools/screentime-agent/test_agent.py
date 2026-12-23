@@ -8,6 +8,7 @@ that keeps per-computer running totals the way the real one does.
 import array
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import tempfile
@@ -46,6 +47,10 @@ class FakeSystem:
         self.notes = []       # (login, title without its emoji, body, replace_id)
         self.looks = []       # (level, kind, minutes) of each note
         self.sounds = []      # levels played
+        self.has_cards = False
+        self.cards = []       # (login, card, kind) shown as cards
+        self.card_up = {}     # login -> the card on screen
+        self.enabled = []
         self.closed = []      # (login, id, when)
         self.on_screen = {}   # id -> login: banners currently showing
         self.terminated = []
@@ -72,6 +77,22 @@ class FakeSystem:
 
     def play(self, login, level):
         self.sounds.append(level)
+
+    def enable_cards(self, login):
+        self.enabled.append(login)
+        return True
+
+    def show_card(self, login, card, kind="timer"):
+        if self.has_cards:
+            self.cards.append((login, card, kind))
+            self.card_up[login] = card
+        return self.has_cards
+
+    def hide_card(self, login):
+        self.card_up.pop(login, None)
+
+    def fix_volumes(self, login):
+        pass
 
     def close(self, login, nid):
         self.closed.append((login, nid, self.clock() if self.clock else None))
@@ -136,7 +157,10 @@ class AgentTest(unittest.TestCase):
         return pst.pam_check(self.state_path, env={"PAM_USER": user, "PAM_TYPE": "account"}, today=self.clock.date)
 
     def titles(self):
-        return [n[1] for n in self.sys.notes]
+        return [n[1] for n in self.sys.notes if not n[1].startswith("Hi ")]  # without the hello at login
+
+    def card_titles(self):
+        return [c["title"] for _, c, _ in self.sys.cards]
 
     # --- counting ---
 
@@ -188,7 +212,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.titles()[-1], "5 minutes left!")
         self.run_for(3 * 60 + 30)  # under a minute
         self.assertEqual(self.titles(), ["15 minutes left", "5 minutes left!", "Last minute!"], "one warning per threshold")
-        self.assertEqual(self.sys.sounds, ["soon", "urgent", "final"])
+        self.assertEqual(self.sys.sounds, ["bonus", "soon", "urgent", "final"], "hello, then the warnings")
         self.assertEqual(self.agent.state["states"]["en"], "warning")
         self.assertEqual(self.pam("en"), 0)
 
@@ -266,7 +290,9 @@ class AgentTest(unittest.TestCase):
         self.api.people["en"]["weekday"] = 16
         self.agent.tick()
         self.sys.current = [sess("en")]
-        self.run_for(70)  # 15 min left: first warning
+        self.run_for(50)
+        self.sys.notes.clear(), self.sys.closed.clear()  # the hello at login
+        self.run_for(20)  # 15 min left: first warning
         self.assertEqual(len(self.sys.notes), 1)
         shown_at = self.clock.t
         self.run_for(15)
@@ -310,22 +336,23 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.terminated, [])
         self.assertEqual(self.pam("en"), 0)
         self.assertEqual(self.agent.state["states"]["en"], "over")
-        n = self.titles().count("Screen time is up for today")
+        over = lambda: sum(level.startswith("over") for level, _, _ in self.sys.looks)
+        n = over()
         self.assertIn(n, (6, 7), "a reminder every 5 minutes for 31 minutes")
         self.sys.current = [sess("en", idle=True)]
         self.run_for(20 * 60)
-        self.assertEqual(self.titles().count("Screen time is up for today"), n, "no nagging an empty chair")
+        self.assertEqual(over(), n, "no nagging an empty chair")
 
     def test_alerts_get_more_urgent_past_zero_and_start_over_with_new_time(self):
         self.api.people["en"].update(weekday=46, warn=[45, 30, 15, 5, 1], mode="nag")
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.run_for(46 * 60 + 16 * 60)
-        self.assertEqual(self.sys.sounds, ["info", "info", "soon", "urgent", "final", "over1", "over2", "over3", "over3"])
+        self.assertEqual(self.sys.sounds, ["bonus", "info", "info", "soon", "urgent", "final", "over1", "over2", "over3", "over3"])
         self.assertEqual([m for _, kind, m in self.sys.looks if kind == "timer"], [45, 30, 15, 5, 1])
         self.api.bonus[("en", self.clock.date)] = 18 * 60
         self.run_for(65)
-        self.assertIn("bonus", self.sys.sounds)
+        self.assertIn("bonus", self.sys.sounds[1:])
         self.run_for(5 * 60)
         self.assertEqual(self.sys.sounds[-1], "over1", "the next time they run out starts gently again")
 
@@ -337,6 +364,88 @@ class AgentTest(unittest.TestCase):
         self.run_for(12 * 60)
         self.assertEqual(self.sys.sounds, [])
         self.assertTrue(self.sys.notes)
+
+    # --- cards ---
+
+    def test_cards_replace_notifications(self):
+        self.sys.has_cards = True
+        self.api.people["en"].update(weekday=240, mode="nag", turn=self.turn(full=20 * 60))
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(26 * 60)
+        self.assertEqual(self.sys.notes, [])
+        self.assertEqual(self.sys.enabled, ["en"])
+        self.assertEqual(self.card_titles(), ["Hi En! You have 20 minutes", "minutes left", "minutes left!", "Last minute!",
+                                              "Time to recharge!", "Battery empty"])
+        cards = [c for _, c, _ in self.sys.cards]
+        self.assertAlmostEqual(cards[1]["battery"], 0.75, delta=0.01)
+        self.assertEqual(cards[1]["number"], "15")
+        self.assertAlmostEqual(cards[3]["countdown"], 60, delta=5)
+        self.assertEqual([bool(c.get("logout")) for c in cards], [False] * 4 + [True] * 2)
+
+    def test_countdown_card_goes_when_paused_or_given_time(self):
+        self.sys.has_cards = True
+        self.api.people["en"].update(weekday=2, mode="nag")
+        for change in ("lock", "bonus"):
+            self.agent.tick()
+            self.sys.current = [sess("en")]
+            self.run_for(80)
+            self.assertIn("countdown", self.sys.card_up["en"])
+            if change == "lock":
+                self.sys.current = [sess("en", locked=True)]
+                self.run_for(5)
+                self.assertEqual(self.sys.card_up, {})
+                self.api.bonus[("en", self.clock.date)] = 80
+                self.run_for(120)
+            else:
+                self.api.bonus[("en", self.clock.date)] = 3600
+                self.run_for(65)
+                self.assertNotIn("countdown", self.sys.card_up.get("en", {}))
+
+    def test_hello_at_login_and_after_a_break(self):
+        self.sys.has_cards = True
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.agent.tick()
+        self.assertEqual(self.sys.cards, [], "waits for the desktop")
+        self.run_for(15)
+        self.assertEqual(self.card_titles(), ["Hi En! You have 1 hour"])
+        self.sys.current = [sess("en", locked=True)]
+        self.run_for(60)
+        self.sys.current = [sess("en")]
+        self.run_for(60)
+        self.assertEqual(len(self.sys.cards), 1, "not after a minute away")
+        self.sys.current = [sess("en", locked=True)]
+        self.run_for(11 * 60)
+        self.sys.current = [sess("en")]
+        self.run_for(15)
+        self.assertEqual(self.card_titles()[-1], "Hi En! You have 59 minutes")
+        self.sys.current = []
+        self.run_for(10)
+        self.sys.current = [sess("en", "9")]
+        self.run_for(15)
+        self.assertEqual(len(self.sys.cards), 3, "a new login")
+
+    def test_hello_mentions_the_turn_and_the_day(self):
+        self.api.people["en"].update(weekday=240, turn=self.turn(full=3600))
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(40)  # no cards here: falls back to a notification
+        self.assertEqual([(n[1], n[2]) for n in self.sys.notes],
+                         [("Hi En! You have 59 minutes", "in this turn, and 3 hours 59 minutes left today.")])
+
+    def test_no_hello_when_the_agent_restarts(self):
+        self.sys.current = [sess("en")]
+        self.run_for(60)
+        self.assertEqual(self.sys.notes, [])
+
+    def test_no_hello_when_out_of_time(self):
+        self.api.people["en"].update(weekday=0, mode="nag")
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(40)
+        self.assertEqual(self.titles(), ["That's all for today!"])
+        self.assertEqual(len(self.sys.notes), 1)
 
     def test_unknown_mode_is_nag(self):
         self.api.people["en"].update(weekday=1, mode=None)
@@ -373,9 +482,9 @@ class AgentTest(unittest.TestCase):
         self.sys.current = [sess("en")]
         self.run_for(6 * 60)
         self.assertEqual(self.titles()[-1], "5 minutes left!")
-        self.assertIn("Then it's Sam's turn", self.sys.notes[-1][2])
         self.run_for(5 * 60)
-        self.assertEqual(self.titles()[-1], "Time to swap! Sam's turn")
+        self.assertEqual(self.titles()[-1], "Time to recharge!")
+        self.assertFalse([n for n in self.sys.notes if "Sam" in n[1] + n[2]], "never point at a sibling")
         self.assertEqual(self.agent.state["states"]["en"], "over")
         # Recharged: the server hands out a full turn again.
         self.api.people["en"]["turn"] = self.turn(full=3600)
@@ -612,13 +721,81 @@ class MediaTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             media = pst.Media(d)
             for level in pst.LEVELS:
-                for kind, minutes in (("timer", 45), ("timer", 120), ("swap", 0), ("break", 0), ("stop", 0), ("bonus", 0)):
+                for kind, minutes in (("timer", 45), ("timer", 120), ("battery", 0), ("charged", 0), ("stop", 0), ("bonus", 0)):
                     ET.parse(media.icon(kind, level, minutes))
 
     def test_a_missing_media_folder_falls_back(self):
         media = pst.Media("/proc/nope")
         self.assertEqual(media.icon("timer", "info", 5), "alarm-symbolic")
         self.assertIsNone(media.sound("info"))
+
+
+class DuckTest(unittest.TestCase):
+    """Ducker against a pretend sound server."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.streams = {5: ["Game", [60000, 60000]], 6: ["Music", [30000]]}
+        self.clock = Clock()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def pactl(self, prefix, *args):
+        if args[0] == "set-sink-input-volume":
+            if int(args[1]) not in self.streams:
+                raise OSError("no such stream")
+            self.streams[int(args[1])][1] = [int(v) for v in args[2:]]
+            return ""
+        return json.dumps([{"index": i, "properties": {"application.name": app},
+                            "volume": {str(n): {"value": v} for n, v in enumerate(vol)}} for i, (app, vol) in self.streams.items()])
+
+    def ducker(self):
+        return pst.Ducker(os.path.join(self.dir.name, "ducked.json"), run=self.pactl, clock=self.clock)
+
+    def test_down_and_back(self):
+        d = self.ducker()
+        d.duck("en", [])
+        self.assertEqual(self.streams[5][1], [30000, 30000])
+        d.restore("en", [])
+        self.assertEqual((self.streams[5][1], self.streams[6][1]), ([60000, 60000], [30000]))
+        self.assertFalse(d.pending("en"))
+
+    def test_a_crash_in_between_is_repaired_and_never_ducked_twice(self):
+        self.ducker().duck("en", [])
+        self.ducker().duck("en", [])  # a new process; the old one never restored
+        self.assertEqual(self.streams[5][1], [30000, 30000])
+        self.ducker().restore("en", [])
+        self.assertEqual(self.streams[5][1], [60000, 60000])
+
+    def test_a_volume_someone_changed_is_left_alone(self):
+        d = self.ducker()
+        d.duck("en", [])
+        self.streams[5][1] = [10000, 10000]
+        d.restore("en", [])
+        self.assertEqual(self.streams[5][1], [10000, 10000])
+
+    def test_a_game_that_quit_while_low_is_repaired_when_it_returns(self):
+        d = self.ducker()
+        d.duck("en", [])
+        game = self.streams.pop(5)
+        d.restore("en", [])
+        self.assertTrue(d.pending("en"))
+        self.streams[9] = game
+        d.restore("en", [])
+        self.assertEqual(self.streams[9][1], [60000, 60000])
+        self.assertFalse(d.pending("en"))
+
+
+class ExtensionTest(unittest.TestCase):
+    def test_installs_readable_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(pst.install_extension(os.path.join(d, "none", "extensions")))
+            self.assertTrue(pst.install_extension(os.path.join(d, "extensions")))
+            folder = os.path.join(d, "extensions", pst.EXTENSION_ID)
+            with open(os.path.join(folder, "metadata.json")) as f:
+                self.assertEqual(json.load(f)["uuid"], pst.EXTENSION_ID)
+            self.assertEqual(os.stat(os.path.join(folder, "extension.js")).st_mode & 0o777, 0o644)
 
 
 class ParseTest(unittest.TestCase):

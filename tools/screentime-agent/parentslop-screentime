@@ -21,6 +21,11 @@ Runs as root (systemd unit parentslop-screentime.service):
   * Each one has a level (LEVELS) with its own sound, colour and time on screen, from a soft chime at 45
     minutes to an alarm that gets worse with every reminder past zero. The sounds and icons are made here
     (MEDIA_DIR), because self-updates only replace this one file.
+  * They're drawn as big coloured cards by a small GNOME Shell extension (EXTENSION_JS) that this program
+    installs and turns on for the kids; GNOME loads it at their next login. If it isn't there or doesn't
+    answer, they get a normal desktop notification. Other programs' sound is turned down while ours plays.
+  * Wording: always about their own battery, calm and factual. Never name whose turn is next: the computer
+    is the impartial one here, and a sibling must not look like the reason that time ended.
   * It writes the result to a state file that the PAM check (`pam-check`, run by pam_exec) reads to stop
     a kid with no time left from logging back in.
   * Offline it keeps counting locally and enforces from the last numbers it got (or the plain weekday/
@@ -42,9 +47,10 @@ Usage:
                                             (info soon urgent final over1 over2 over3 bonus)
 
 Config: /etc/parentslop-screentime.conf (key = value): server, token, group, tick, report_every,
-count_idle, offline (enforce | open), banner_seconds, sounds, nag_every, auto_update.
+count_idle, offline (enforce | open), banner_seconds, sounds, cards, nag_every, auto_update.
 """
 
+import ast
 import datetime
 import grp
 import json
@@ -63,10 +69,12 @@ import urllib.error
 import urllib.request
 import wave
 
-VERSION = "3"
+VERSION = "4"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # generated sounds and icons, readable by the kids
+DUCKED_PATH = os.path.join(os.path.dirname(STATE_PATH), "ducked.json")  # other programs' volumes to put back
+EXTENSIONS_DIR = "/usr/share/gnome-shell/extensions"
 SIGNERS_PATH = "/etc/parentslop-screentime.signers"
 DEFAULT_CONF = {
     "server": "https://parentslop.com",
@@ -78,14 +86,31 @@ DEFAULT_CONF = {
     "offline": "enforce",   # enforce: keep enforcing from cached numbers; open: stop enforcing after 15 min offline
     "banner_seconds": 8,    # take our notification banners down after this long (more for urgent ones; 0 = leave them up)
     "sounds": True,         # play a sound with each notification
+    "cards": True,          # big cards drawn by our GNOME extension (False = normal notifications)
     "auto_update": True,    # install newer signed versions from the server
     "nag_every": 300,       # nag mode: seconds between reminders while they play on
 }
 TURNS_OFFLINE = 10 * 60     # stop enforcing turns after this long offline (only the server knows when they've recharged)
 OPEN_AFTER_OFFLINE = 15 * 60
 RELOGIN_NOTICE = 30         # seconds of warning for someone who gets back in after being logged out
+WELCOME_DELAY = 8           # seconds after a login or unlock before saying how much time there is (the desktop is still starting)
+WELCOME_GIVE_UP = 30        # by then use a normal notification if cards still don't answer
+WELCOME_AGAIN = 10 * 60     # back after being away this long counts like a login
 COUNTDOWN_EVERY = 30        # refresh the grace countdown notification this often
 NO_TIME_MESSAGE = "No screen time left today. Ask a parent if you need more."
+
+
+# Reminders after time ran out: the first, the second, and every later one. See "Wording" at the top.
+NAGS_TURN = [
+    ("Time to recharge!", "Your battery is empty. Going outside, reading or making something recharges it fastest."),
+    ("Battery empty", "Save and log out so it can start recharging."),
+    ("Still empty", "It can't recharge while you're on the computer. Save and log out."),
+]
+NAGS_DAY = [
+    ("That's all for today!", "Your screen time is used up. Save and log out."),
+    ("Done for today", "Save and log out. You get new screen time tomorrow."),
+    ("Still done for today", "Save and log out. You get new screen time tomorrow."),
+]
 
 
 def log(*args):
@@ -105,7 +130,7 @@ def load_conf(path=CONF_PATH):
                     conf[k] = max(1, int(v))
                 elif k == "banner_seconds":
                     conf[k] = max(0, int(v))
-                elif k in ("count_idle", "auto_update", "sounds"):
+                elif k in ("count_idle", "auto_update", "sounds", "cards"):
                     conf[k] = v.lower() in ("1", "yes", "true", "on")
                 else:
                     conf[k] = v
@@ -149,6 +174,257 @@ LEVELS = {
 }
 
 
+# level -> how its card looks (all sizes in % of the screen width). seconds: time on screen; pulse: how many
+# times (-1 = until it goes); glow: coloured screen edges; band: across the whole screen; logout: a button
+# that opens GNOME's own log out dialog (which can be cancelled).
+CARDS = {
+    "info":   {"color": "#1f6fe0", "width": 34, "size": 2.5, "seconds": 10},
+    "soon":   {"color": "#ffb300", "ink": "#1d1300", "width": 39, "size": 2.5, "seconds": 10},
+    "urgent": {"color": "#d94800", "width": 44, "size": 3.1, "seconds": 12, "pulse": 3},
+    "final":  {"color": "#d3122a", "width": 52, "size": 3.1, "seconds": 12, "pulse": -1},
+    "over1":  {"color": "#d3122a", "width": 62, "size": 4.8, "seconds": 20, "pulse": -1, "glow": True, "logout": "Log out"},
+    "over2":  {"color": "#b30d45", "width": 72, "size": 5.6, "seconds": 20, "pulse": -1, "glow": True, "logout": "Log out"},
+    "over3":  {"color": "#8a0052", "width": 100, "size": 7.2, "seconds": 20, "pulse": -1, "glow": True, "logout": "Log out", "band": True},
+    "bonus":  {"color": "#127a3e", "width": 46, "size": 2.5, "seconds": 10},
+}
+
+EXTENSION_ID = "screentime@parentslop.com"
+EXTENSION_META = {
+    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 1,
+    "description": "Shows screen time cards for the parentslop-screentime service.",
+    "shell-version": ["45", "46", "47", "48", "49", "50"],
+}
+# A running shell keeps the version it loaded at login, so everything about a card's look comes in its JSON.
+# Only the log out button is reactive; other clicks, and all keys, go to the game underneath.
+EXTENSION_JS = r'''// Installed by parentslop-screentime; changes are overwritten.
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+const IFACE = `<node><interface name="com.parentslop.ScreenTime">
+  <method name="Show"><arg type="s" direction="in" name="card"/><arg type="b" direction="out" name="shown"/></method>
+  <method name="Hide"/>
+</interface></node>`;
+const num = (v, min, max, fallback) => Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+const color = (v, fallback) => /^#[0-9a-f]{6}$/i.test(v) ? v : fallback;
+const text = (v) => String(v ?? '').slice(0, 200);
+const clock = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+export default class ScreenTimeExtension extends Extension {
+    enable() {
+        this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
+        this._dbus.export(Gio.DBus.session, '/com/parentslop/ScreenTime');
+    }
+
+    disable() {
+        this._dbus?.unexport();
+        this._dbus = null;
+        this._remove();
+    }
+
+    Hide() {
+        this._remove();
+    }
+
+    Show(json) {
+        try {
+            this._remove();
+            this._show(JSON.parse(json));
+            return true;
+        } catch (e) {
+            console.error(`screentime card: ${e}`);
+            this._remove();
+            return false;
+        }
+    }
+
+    _show(c) {
+        const m = Main.layoutManager.focusMonitor ?? Main.layoutManager.primaryMonitor;
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const unit = Math.min(m.width, m.height * 16 / 9) / 100; // 1% of the width, in real pixels
+        const px = (n) => `${Math.max(1, Math.round(n * unit / scale))}px`; // in CSS pixels
+        const bg = color(c.color, '#1f6fe0'), ink = color(c.ink, '#ffffff');
+        const size = num(c.size, 1, 12, 2.5);
+        const animate = St.Settings.get().enable_animations;
+
+        const layer = new St.Widget({x: m.x, y: m.y, width: m.width, height: m.height, clip_to_allocation: true});
+        this._layer = layer;
+        this._timers = [];
+        Main.layoutManager.addTopChrome(layer, {affectsInputRegion: false, affectsStruts: false, trackFullscreen: false});
+        // Keep games on the compositor while the card is up, or it could be hidden behind them.
+        if (global.compositor?.disable_unredirect)
+            global.compositor.disable_unredirect();
+        else
+            Meta.disable_unredirect_for_display(global.display);
+        this._held = true;
+
+        if (c.glow) {
+            const d = Math.round(7 * unit), rgb = [1, 3, 5].map((i) => parseInt(bg.slice(i, i + 2), 16)).join(',');
+            const clear = `rgba(${rgb},0)`, solid = `rgba(${rgb},0.9)`;
+            for (const [x, y, w, h, dir, from, to] of [
+                [0, 0, m.width, d, 'vertical', solid, clear], [0, m.height - d, m.width, d, 'vertical', clear, solid],
+                [0, 0, d, m.height, 'horizontal', solid, clear], [m.width - d, 0, d, m.height, 'horizontal', clear, solid]]) {
+                const edge = new St.Widget({x, y, width: w, height: h, style:
+                    `background-gradient-direction: ${dir}; background-gradient-start: ${from}; background-gradient-end: ${to};`});
+                layer.add_child(edge);
+                if (animate)
+                    edge.ease({opacity: 110, duration: 900, mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD, repeatCount: -1, autoReverse: true});
+            }
+        }
+
+        const width = Math.round(c.band ? m.width : num(c.width, 10, 100, 34) * unit);
+        const [padY, padX, spacing, line] = c.band ? [2.5, 9, size * 0.7, 0] : [size * 0.5, size * 0.75, size * 0.7, 0.25];
+        const card = new St.BoxLayout({width, style:
+            `background-color: ${bg}; color: ${ink}; padding: ${px(padY)} ${px(padX)}; spacing: ${px(spacing)}; ` +
+            'font-family: Ubuntu, Cantarell, sans-serif;' +
+            (c.band ? `border-top: ${px(0.4)} solid ${ink}; border-bottom: ${px(0.4)} solid ${ink};`
+                : `border: ${px(line)} solid ${ink}; border-radius: ${px(1.6)}; box-shadow: 0 ${px(0.7)} ${px(2)} rgba(0,0,0,0.5);`)});
+        layer.add_child(card);
+
+        let big = null, side = 0; // side: width of what's left of the text
+        if (c.icon) {
+            side = size * 2.1 * unit;
+            card.add_child(new St.Icon({gicon: Gio.icon_new_for_string(text(c.icon)), y_align: Clutter.ActorAlign.CENTER,
+                style: `icon-size: ${px(size * 2.1)};`}));
+        } else if (c.number !== undefined || c.countdown) {
+            big = new St.Label({text: text(c.number), y_align: Clutter.ActorAlign.CENTER,
+                style: `font-size: ${px(size * 2.4)}; font-weight: bold; font-feature-settings: "tnum";`});
+            big.clutter_text.ellipsize = 0;
+            card.add_child(big);
+            // Wide enough for the whole countdown, so the card doesn't shift as it runs.
+            const now = big.text;
+            if (c.countdown)
+                big.text = '0:00';
+            side = Math.ceil(big.get_preferred_width(-1)[1]);
+            big.text = now;
+            big.set_width(side);
+        }
+        const col = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
+        if ('orientation' in col)
+            col.orientation = Clutter.Orientation.VERTICAL;
+        else
+            col.vertical = true;
+        card.add_child(col);
+        for (const [t, css] of [[c.title, `font-size: ${px(size)}; font-weight: bold;`],
+            [c.body, `font-size: ${px(Math.max(1.75, size * 0.42))};`]]) {
+            const label = new St.Label({text: text(t), style: css});
+            label.clutter_text.line_wrap = true;
+            label.clutter_text.ellipsize = 0;
+            col.add_child(label);
+        }
+        if (Number.isFinite(c.battery)) {
+            const w = Math.round(num(c.batteryWidth, 5, 90, 20) * unit), h = Math.round(1.3 * unit);
+            const box = new St.Widget({width: w, height: h, x_align: Clutter.ActorAlign.START, style:
+                `border: ${px(0.2)} solid ${ink}; border-radius: ${px(0.5)}; margin-top: ${px(0.8)};`});
+            const gap = Math.round(0.4 * unit);
+            box.add_child(new St.Widget({x: gap, y: gap, height: Math.max(1, h - 2 * gap),
+                width: Math.max(1, Math.round((w - 2 * gap) * num(c.battery, 0, 1, 1))), style: `background-color: ${ink};`}));
+            col.add_child(box);
+        }
+
+        let button = null;
+        if (c.logout) {
+            button = new St.Button({label: text(c.logout), reactive: true, can_focus: false, track_hover: true,
+                x_align: Clutter.ActorAlign.START});
+            const paint = () => button.set_style(`background-color: ${ink}; color: ${bg}; font-weight: bold; ` +
+                `font-size: ${px(2)}; padding: ${px(0.8)} ${px(1.8)}; margin-top: ${px(1.2)}; border-radius: ${px(0.9)};` +
+                (button.hover ? `box-shadow: 0 0 0 ${px(0.35)} rgba(0,0,0,0.45);` : ''));
+            paint();
+            button.connect('notify::hover', paint);
+            button.connect('clicked', () => {
+                this._remove();
+                SystemActions.getDefault().activateLogout();
+            });
+            col.add_child(button);
+            Main.layoutManager.trackChrome(button, {affectsInputRegion: true, affectsStruts: false, trackFullscreen: false});
+        }
+
+        // Give the text its exact size: a box layout doesn't leave room for lines that wrap.
+        const colWidth = Math.floor(width - side - (2 * (padX + line) + (side ? spacing : 0)) * unit - 4 * scale);
+        col.set_width(colWidth);
+        col.set_height(Math.ceil(col.get_preferred_height(colWidth)[1]));
+
+        const y = Math.round((c.band ? 15 : 3) * unit);
+        card.set_position(Math.round((m.width - width) / 2), y);
+        card.set_pivot_point(0.5, 0.5);
+        if (animate) {
+            card.translation_y = -Math.round(25 * unit) - y;
+            card.ease({translation_y: 0, duration: 450, mode: Clutter.AnimationMode.EASE_OUT_BACK, onComplete: () => {
+                const pulse = num(c.pulse, -1, 50, 0);
+                if (pulse && this._layer === layer) {
+                    card.ease({scale_x: 1.035, scale_y: 1.035, duration: 450, mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
+                        repeatCount: pulse < 0 ? -1 : pulse * 2 - 1, autoReverse: true});
+                }
+            }});
+        }
+
+        let seconds = num(c.seconds, 1, 120, 10);
+        if (c.countdown && big) {
+            const end = GLib.get_monotonic_time() / 1e6 + num(c.countdown, 1, 3600, 60);
+            const tick = () => {
+                big.text = clock(Math.max(0, Math.ceil(end - GLib.get_monotonic_time() / 1e6)));
+                return GLib.SOURCE_CONTINUE;
+            };
+            tick();
+            this._timers.push(GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, tick));
+            seconds = num(c.countdown, 1, 3600, 60) + 8; // stays at 0:00 until the next card replaces it
+        }
+        const until = GLib.get_monotonic_time() / 1e6 + seconds;
+        this._timers.push(GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            if (GLib.get_monotonic_time() / 1e6 < until || button?.hover)
+                return GLib.SOURCE_CONTINUE; // don't vanish from under the pointer
+            this._remove();
+            return GLib.SOURCE_CONTINUE; // _remove() took this timer away already
+        }));
+    }
+
+    _remove() {
+        for (const id of this._timers ?? [])
+            GLib.Source.remove(id);
+        this._timers = [];
+        if (this._layer) {
+            Main.layoutManager.removeChrome(this._layer);
+            this._layer.destroy();
+            this._layer = null;
+        }
+        if (this._held) {
+            this._held = false;
+            if (global.compositor?.enable_unredirect)
+                global.compositor.enable_unredirect();
+            else
+                Meta.enable_unredirect_for_display(global.display);
+        }
+    }
+}
+'''
+
+
+def install_extension(base=EXTENSIONS_DIR):
+    """Put the card extension where every user's GNOME finds it. Returns False if GNOME isn't here."""
+    if not os.path.isdir(os.path.dirname(base)):
+        return False
+    d = os.path.join(base, EXTENSION_ID)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    for name, content in (("extension.js", EXTENSION_JS), ("metadata.json", json.dumps(EXTENSION_META, indent=2) + "\n")):
+        path = os.path.join(d, name)
+        try:
+            with open(path) as f:
+                if f.read() == content:
+                    continue
+        except OSError:
+            pass
+        with open(path + ".tmp", "w") as f:
+            f.write(content)
+        os.chmod(path + ".tmp", 0o644)
+        os.replace(path + ".tmp", path)
+    return True
+
+
 def level_for(seconds):
     m = fmt_minutes(seconds)
     return "info" if m > 15 else "soon" if m > 5 else "urgent" if m > 1 else "final"
@@ -163,15 +439,16 @@ def _beeps(freqs, step, length, volume, start=0.0):
 
 
 # level -> notes: (start, frequency in Hz, length, volume 0-1, voice). "bell" fades out softly, "beep" is an alarm clock.
+# They have to carry over a game's own sound, so even the soft ones are fairly loud, high and said twice.
 SOUNDS = {
-    "info":   [(0, 659, 0.9, 0.30, "bell"), (0.18, 880, 1.1, 0.30, "bell")],
-    "soon":   [(0, 784, 0.8, 0.45, "bell"), (0.16, 988, 0.8, 0.45, "bell"), (0.32, 1175, 1.2, 0.45, "bell")],
-    "urgent": [n for i in range(3) for n in _beeps([988, 988], 0.16, 0.10, 0.45, i * 0.6)],
-    "final":  [n for i in range(3) for n in _beeps([1175] * 4, 0.12, 0.08, 0.65, i * 0.7)],
-    "over1":  _beeps([880, 659] * 4, 0.24, 0.22, 0.70),
-    "over2":  _beeps([988, 740] * 8, 0.18, 0.17, 0.82),
-    "over3":  _beeps([988, 1175, 1397] * 12, 0.11, 0.105, 0.95),
-    "bonus":  [(i * 0.12, f, 0.9, 0.35, "bell") for i, f in enumerate((523, 659, 784, 1047))],
+    "info":   [(t + i * 0.18, f, 0.9, 0.55, "bell") for t in (0, 0.9) for i, f in enumerate((1047, 1568))],
+    "soon":   [(t + i * 0.15, f, 0.8, 0.60, "bell") for t in (0, 0.85) for i, f in enumerate((1047, 1319, 1568))],
+    "urgent": [n for i in range(4) for n in _beeps([1175, 1175], 0.16, 0.11, 0.68, i * 0.55)],
+    "final":  [n for i in range(4) for n in _beeps([1397] * 4, 0.12, 0.09, 0.78, i * 0.65)],
+    "over1":  _beeps([1175, 880] * 6, 0.22, 0.21, 0.85),
+    "over2":  _beeps([1319, 988] * 10, 0.17, 0.165, 0.92),
+    "over3":  _beeps([1175, 1397, 1661] * 14, 0.11, 0.107, 0.98),
+    "bonus":  [(i * 0.12, f, 0.9, 0.50, "bell") for i, f in enumerate((523, 659, 784, 1047))],
 }
 RATE = 22050
 
@@ -180,7 +457,7 @@ def synth(notes):
     """16-bit mono samples for a list of notes (see SOUNDS)."""
     out = [0.0] * int(RATE * (max(t + d for t, _, d, _, _ in notes) + 0.05))
     for start, freq, length, volume, voice in notes:
-        partials = ((1, 0.75), (2, 0.18), (3, 0.07)) if voice == "bell" else ((1, 0.62), (3, 0.26), (5, 0.12))
+        partials = ((1, 0.62), (2, 0.25), (3, 0.13)) if voice == "bell" else ((1, 0.62), (3, 0.26), (5, 0.12))
         n, first = int(RATE * length), int(RATE * start)
         for i in range(n):
             t = i / RATE
@@ -196,7 +473,7 @@ def synth(notes):
 
 
 def icon_svg(kind, level, minutes=0):
-    """timer = a dial with the minutes left; swap, break, stop and bonus are symbols."""
+    """timer = a dial with the minutes left; battery (empty), charged, stop and bonus are symbols."""
     colour = LEVELS[level][1]
     white = 'fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"'
     if kind == "timer":
@@ -209,8 +486,8 @@ def icon_svg(kind, level, minutes=0):
                f'font-size="{54 if len(text) < 3 else 38}" text-anchor="middle" fill="#fff">{text}</text>')
     else:
         art = {
-            "swap": f'<path {white} d="M34 50H92M76 34L92 50L76 66M94 80H36M52 64L36 80L52 96"/>',
-            "break": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "16" + chr(34))} d="M49 42V86M79 42V86"/>',
+            "battery": (f'<path {white} d="M28 44H92V84H28ZM101 57V71"/><path fill="#fff" d="M37 53H44V75H37Z"/>'),
+            "charged": f'<path {white} d="M28 44H92V84H28ZM101 57V71"/><path fill="#fff" d="M37 53H83V75H37Z"/>',
             "stop": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "15" + chr(34))} d="M64 32V70M64 95V95.1"/>',
             "bonus": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "15" + chr(34))} d="M64 36V92M36 64H92"/>',
         }[kind]
@@ -257,6 +534,103 @@ class Media:
             log(f"no icon: {e!r}")
             return "alarm-symbolic"
 
+    def glyph(self, kind):
+        """The symbol alone, for cards, which bring their own background. None if there isn't one."""
+        if kind == "timer":
+            return None
+        try:
+            svg = re.sub(r'(viewBox="0 0 128 128">)<[^>]*/>', r"\1", icon_svg(kind, "over1")).replace('"0 0 128 128"', '"20 20 88 88"')
+            return self._write(f"card-{kind}.svg", lambda f: f.write(svg.encode()))
+        except (OSError, KeyError) as e:
+            log(f"no icon: {e!r}")
+            return None
+
+
+class Ducker:
+    """Turns other programs down while an alert plays, and always puts them back.
+
+    What to put back is on disk before anything changes, so a crash or restart in between is repaired at the
+    next start. A program that quits while it's turned down would come back that quiet (the sound server
+    remembers), so it's kept in the list and repaired when it reappears."""
+    FACTOR = 0.5       # of the volume slider, about -18 dB
+    FORGET = 7 * 86400
+
+    def __init__(self, path=DUCKED_PATH, run=None, clock=time.time):
+        self.path = path
+        self.run = run or self._run
+        self.clock = clock
+        self.lock = threading.RLock()
+
+    @staticmethod
+    def _run(prefix, *args):
+        r = subprocess.run(prefix + ["env", "LC_ALL=C", "pactl", *args], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            raise OSError(f"pactl: {r.stderr.strip()[:200]}")
+        return r.stdout
+
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, login, entries):
+        d = self._load()
+        d[login] = entries
+        d = {k: v for k, v in d.items() if v}
+        if d or os.path.exists(self.path):
+            save_state(d, self.path)
+
+    def pending(self, login):
+        return bool(self._load().get(login))
+
+    def _streams(self, prefix):
+        out = []
+        for s in json.loads(self.run(prefix, "-f", "json", "list", "sink-inputs") or "[]"):
+            p = s.get("properties") or {}
+            out.append({"id": s["index"], "app": p.get("application.name") or p.get("application.process.binary") or "",
+                        "volume": [c["value"] for c in s["volume"].values()]})
+        return out
+
+    @staticmethod
+    def _same(a, b):
+        return len(a) == len(b) and all(abs(x - y) <= 400 for x, y in zip(a, b))
+
+    def duck(self, login, prefix):
+        with self.lock:
+            self.restore(login, prefix)
+            left = self._load().get(login, [])
+            entries = [{**s, "low": [int(v * self.FACTOR) for v in s["volume"]], "at": self.clock()}
+                       for s in self._streams(prefix) if max(s["volume"], default=0) > 4000]
+            self._save(login, left + entries)
+            for e in entries:
+                self._set(prefix, e["id"], e["low"])
+
+    def _set(self, prefix, stream, volume):
+        try:
+            self.run(prefix, "set-sink-input-volume", str(stream), *map(str, volume))
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"volume: {e}")  # it stopped playing just now
+
+    def restore(self, login, prefix):
+        """Put back everything that's still as low as we set it (if someone changed it since, leave it)."""
+        with self.lock:
+            entries = self._load().get(login, [])
+            if not entries:
+                return
+            streams = self._streams(prefix)
+            keep = []
+            for e in entries:
+                exact = [s for s in streams if s["id"] == e["id"] and s["app"] == e["app"]]
+                again = [s for s in streams if s["app"] and s["app"] == e["app"] and self._same(s["volume"], e["low"])]
+                for s in {s["id"]: s for s in exact + again}.values():
+                    if self._same(s["volume"], e["low"]):
+                        self._set(prefix, s["id"], e["volume"])
+                if not exact and not again and e["app"] and self.clock() - e["at"] < self.FORGET:
+                    keep.append(e)
+            self._save(login, keep)
+
 
 # --- The machine: logind, notifications, logging out ---------------------------------------------------
 
@@ -286,8 +660,9 @@ class Session:
 class System:
     PROPS = ["Id", "Name", "User", "Active", "LockedHint", "IdleHint", "Class", "Type", "Remote", "State"]
 
-    def __init__(self, media=None):
+    def __init__(self, media=None, ducker=None):
         self.media = media or Media()
+        self.ducker = ducker or Ducker()
 
     def sessions(self):
         out = subprocess.run(["loginctl", "list-sessions", "--no-legend", "--no-pager"],
@@ -361,21 +736,82 @@ class System:
             log(f"notify {login} failed: {e}")
             return None
 
+    def enable_cards(self, login):
+        """Turn our GNOME extension on for LOGIN; it loads when they next log in. True = done, False = try again."""
+        prefix = self._as_user(login)
+        if not prefix:
+            return False
+        try:
+            def gsettings(*args):
+                r = subprocess.run(prefix + ["gsettings", *args], capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    raise OSError(r.stderr.strip()[:200])
+                return r.stdout.strip()
+            on = list(ast.literal_eval(gsettings("get", "org.gnome.shell", "enabled-extensions").removeprefix("@as ")))
+            if EXTENSION_ID not in on:
+                gsettings("set", "org.gnome.shell", "enabled-extensions", str(on + [EXTENSION_ID]))
+                log(f"turned on cards for {login} (from their next login)")
+        except (subprocess.SubprocessError, OSError, ValueError, SyntaxError) as e:
+            log(f"can't turn on cards for {login}: {e}")
+        return True
+
+    def _card_call(self, login, method, *args):
+        prefix = self._as_user(login)
+        if not prefix:
+            return ""
+        try:
+            return subprocess.run(prefix + ["gdbus", "call", "--session", "--timeout", "5", "--dest", "org.gnome.Shell",
+                                            "--object-path", "/com/parentslop/ScreenTime",
+                                            "--method", f"com.parentslop.ScreenTime.{method}", *args],
+                                  capture_output=True, text=True, timeout=10).stdout.strip()
+        except (subprocess.SubprocessError, OSError) as e:
+            log(f"card for {login} failed: {e}")
+            return ""
+
+    def show_card(self, login, card, kind="timer"):
+        """Show a card (see CARDS and EXTENSION_JS). False if their GNOME doesn't have the extension (yet)."""
+        icon = self.media.glyph(kind)
+        card = {**card, **({"icon": icon} if icon else {})}
+        return self._card_call(login, "Show", json.dumps(json.dumps(card))) == "(true,)"
+
+    def hide_card(self, login):
+        self._card_call(login, "Hide")
+
+    def fix_volumes(self, login):
+        """Put back volumes that couldn't be put back right after an alert (see Ducker)."""
+        prefix = self._as_user(login)
+        if not prefix or not self.ducker.pending(login) or not self.ducker.lock.acquire(blocking=False):
+            return  # nothing to do, or an alert is playing right now
+        try:
+            self.ducker.restore(login, prefix)
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
+            log(f"volume: {e}")
+        finally:
+            self.ducker.lock.release()
+
     def play(self, login, level):
-        """Play a level's sound in LOGIN's session, without holding up the caller."""
+        """Play a level's sound in LOGIN's session, with other sound turned down, without holding up the caller."""
         prefix, path = self._as_user(login), self.media.sound(level)
         player = shutil.which("paplay") or shutil.which("pw-play")
         if not (prefix and path and player):
             return
 
         def run():
-            try:
-                r = subprocess.run(prefix + [player, path], capture_output=True, text=True, timeout=20)
-                if r.returncode != 0:
-                    log(f"sound for {login} failed: {r.stderr.strip()[:200]}")
-            except (subprocess.SubprocessError, OSError) as e:
-                log(f"sound for {login} failed: {e}")
-        threading.Thread(target=run, daemon=True).start()
+            with self.ducker.lock:  # one at a time
+                try:
+                    self.ducker.duck(login, prefix)
+                except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
+                    log(f"can't turn other sound down: {e}")
+                try:
+                    r = subprocess.run(prefix + [player, path], capture_output=True, text=True, timeout=20)
+                    if r.returncode != 0:
+                        log(f"sound for {login} failed: {r.stderr.strip()[:200]}")
+                except (subprocess.SubprocessError, OSError) as e:
+                    log(f"sound for {login} failed: {e}")
+                self.fix_volumes(login)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
 
     def close(self, login, nid):
         """Take one of our notifications down (org.freedesktop.Notifications.CloseNotification)."""
@@ -496,6 +932,7 @@ def empty_state(date):
         "states": {},      # login -> ok | warning | grace | blocked | offline (shown to parents)
         "nag_at": {},      # login -> wall clock of the next reminder (nag mode)
         "nags": {},        # login -> reminders shown since they ran out (they get more urgent)
+        "countdown": {},   # login -> wall clock when the last-minute card on their screen hits 0:00
         "message": {},     # login -> what the PAM check tells them when it refuses
         "remaining": {},   # login -> seconds left as of updated_at
         "updated_at": 0,
@@ -539,6 +976,9 @@ class Agent:
         self.last_report = 0
         self.last_tick = None
         self.last_present = None
+        self.played_at = {}    # login -> when they were last at the computer, since they logged in
+        self.welcome = {}      # login -> when they arrived, until we've told them how much time they have
+        self.cards_on = set()  # logins whose GNOME has been told to load our extension
         self.dirty = True
 
     def _new_day(self, old):
@@ -704,7 +1144,25 @@ class Agent:
         if now - self.last_report >= self.conf["report_every"] or present != self.last_present:
             self.last_report = now
             self.report(present)
+        for login in set(self.played_at) - present:
+            del self.played_at[login]
+        for login, ss in by_login.items():
+            if any(s.on_screen(self.conf["count_idle"]) for s in ss):
+                last = self.played_at.get(login)
+                # Not when we're the one who just started (an update, a restart) and they were already here.
+                if self.last_present is not None and (last is None or now - last > WELCOME_AGAIN):
+                    self.welcome[login] = now
+                self.played_at[login] = now
+            else:
+                self.welcome.pop(login, None)
+        self.welcome = {k: v for k, v in self.welcome.items() if k in present}
         self.last_present = present
+
+        self.cards_on &= present
+        for login in present:
+            if self.conf["cards"] and login not in self.cards_on and self.sys.enable_cards(login):
+                self.cards_on.add(login)
+            self.sys.fix_volumes(login)
 
         for login in self.managed():
             self.enforce(login, by_login.get(login, []), now)
@@ -733,16 +1191,62 @@ class Agent:
             self.state[key][login] = value
             self.dirty = True
 
-    def _notify(self, login, title, body, level, kind="timer", minutes=0, replace=True):
-        rid = self.state["notify_id"].get(login) if replace else None
-        emoji, _, longer = LEVELS[level]
-        nid = self.sys.notify(login, f"{emoji} {title}", body, rid, level=level, kind=kind, minutes=minutes)
+    def _notify(self, login, title, body, level, kind="timer", minutes=0, replace=True, battery=None, countdown=None):
+        self.welcome.pop(login, None)  # this says it already
         if self.conf["sounds"]:
             self.sys.play(login, level)
+        self._set("countdown", login, None)
+        if self.conf["cards"] and self._card(login, title, body, level, kind, minutes, battery, countdown):
+            return
+        rid = self.state["notify_id"].get(login) if replace else None
+        emoji, _, longer = LEVELS[level]
+        if kind == "timer" and level != "final":
+            title = f"{minutes} {title}"
+        nid = self.sys.notify(login, f"{emoji} {title}", body, rid, level=level, kind=kind, minutes=minutes)
         if nid:
             self._set("notify_id", login, nid)
             if self.conf["banner_seconds"]:
                 self._set("close_at", login, [nid, self.clock() + self.conf["banner_seconds"] * longer])
+
+    def _card(self, login, title, body, level, kind="timer", minutes=0, battery=None, countdown=None):
+        card = {**CARDS[level], "title": title, "body": body}
+        if kind == "timer":
+            card["number"] = str(minutes)
+        if battery is not None:
+            card["battery"] = round(max(0.0, min(1.0, battery)), 3)
+        if countdown:
+            card["countdown"] = int(countdown)
+        if not self.sys.show_card(login, card, kind):
+            return False
+        self._set("countdown", login, self.clock() + countdown if countdown else None)
+        return True
+
+    def _say_welcome(self, login, rem, now):
+        """How much time they have, once their desktop is up."""
+        waited = now - self.welcome[login]
+        if waited < WELCOME_DELAY:
+            return
+        info = self.state["server"][login]
+        day, turn = self.day_remaining(login), self.turn_remaining(login)
+        hello = f"Hi {info['name']}! " if info.get("name") else ""
+        title = f"{hello}You have {fmt_duration(rem)}"
+        if turn is not None and turn < day:
+            body = f"in this turn, and {fmt_duration(day)} left today."
+        else:
+            body = "of screen time left today."
+        full = (info.get("turn") or {}).get("fullSeconds") if turn is not None and turn < day else None
+        battery = rem / (full or 3600)
+        if self.conf["cards"] and self._card(login, title, body, "bonus", "charged", battery=battery):
+            if self.conf["sounds"]:
+                self.sys.play(login, "bonus")
+            del self.welcome[login]
+        elif not self.conf["cards"] or waited >= WELCOME_GIVE_UP:
+            self._notify(login, title, body, "bonus", "charged", battery=battery)
+
+    def _hide_countdown(self, login):
+        if self.state["countdown"].get(login) is not None:
+            self.sys.hide_card(login)
+            self._set("countdown", login, None)
 
     def enforce(self, login, sessions, now):
         st = self.state
@@ -757,7 +1261,9 @@ class Agent:
         logged_in = bool(sessions)
         playing = any(s.on_screen(self.conf["count_idle"]) for s in sessions)
         by_turn = self.turn_is_limit(login)
-        up_next = (info.get("turn") or {}).get("upNext", "")
+        ends = self.state["countdown"].get(login)
+        if ends is not None and (not playing or (rem > 0 and abs(now + rem - ends) > 10)):
+            self._hide_countdown(login)  # paused, or a parent changed their time
         offline = self.offline_for() > 2 * self.conf["report_every"] + 30
 
         if rem > 0:
@@ -779,22 +1285,24 @@ class Agent:
             new = [w for w in crossed if w not in warned]
             if new and logged_in:
                 level, minutes = level_for(rem), fmt_minutes(rem)
-                title = "Last minute!" if level == "final" else f"{minutes} minutes left" + ("!" if level == "urgent" else "")
-                if by_turn:
-                    body = f"Then it's {up_next}'s turn." if up_next else "Then it's time for a break."
-                else:
-                    body = "That's all your screen time for today."
-                body += {"info": "", "soon": " Look for a good place to stop.",
-                         "urgent": " Start wrapping up and save.", "final": " Save now!"}[level]
-                self._notify(login, title, body, level, minutes=minutes)
+                title = "Last minute!" if level == "final" else "minutes left" + ("!" if level == "urgent" else "")
+                full = (info.get("turn") or {}).get("fullSeconds") if by_turn else None
+                self._notify(login, title, {
+                    "info": "Then your battery needs to recharge." if by_turn else "That's all your screen time for today.",
+                    "soon": "Look for a good place to stop.",
+                    "urgent": "Start wrapping up and save.",
+                    "final": "Save now.",
+                }[level], level, minutes=minutes, battery=rem / (full or 3600), countdown=rem if level == "final" else None)
                 warned = crossed
             self._set("warned", login, sorted(warned, reverse=True) or None)
+            if login in self.welcome:
+                self._say_welcome(login, rem, now)
             self._set("states", login, "offline" if offline else ("warning" if crossed else "ok"))
             return
 
         # Out of time.
         if info.get("mode") != "logout":
-            self._nag(login, playing, by_turn, up_next, now)
+            self._nag(login, playing, by_turn, now)
             return
         self._set("blocked", login, True)
         self._set("message", login, "Your turn is used up and still recharging. Take a break first." if by_turn else None)
@@ -834,7 +1342,7 @@ class Agent:
         elif now >= kick_at:
             self._logout(login, now)
 
-    def _nag(self, login, playing, by_turn, up_next, now):
+    def _nag(self, login, playing, by_turn, now):
         """Nag mode: keep reminding them while they play on, and nothing else."""
         for key in ("blocked", "message", "grace_ends", "kick_at", "logged_out", "countdown_at"):
             self._set(key, login, None)  # left over if a parent just switched them from logout to nag
@@ -845,14 +1353,8 @@ class Agent:
         n = self.state["nags"].get(login, 0) + 1
         self._set("nags", login, n)
         level = f"over{min(n, 3)}"
-        late = "You're playing past your time. " if n > 1 else ""
-        if by_turn:
-            self._notify(login, f"Time to swap! {up_next}'s turn" if up_next else "Time for a break!",
-                         f"{late}Your turn recharges while you're off the computer: fastest if you go outside, "
-                         "read or make something. Tell ParentSlop what you're doing.",
-                         level, "swap" if up_next else "break")
-        else:
-            self._notify(login, "Screen time is up for today", f"{late}Please save your work and log out.", level, "stop")
+        title, body = (NAGS_TURN if by_turn else NAGS_DAY)[min(n, 3) - 1]
+        self._notify(login, title, body, level, "battery" if by_turn else "stop")
 
     def _logout(self, login, now):
         self.sys.terminate(login)
@@ -860,6 +1362,7 @@ class Agent:
         self._set("kick_at", login, None)
         self._set("notify_id", login, None)
         self._set("close_at", login, None)
+        self._set("countdown", login, None)
         self._set("states", login, "blocked")
 
     def run(self):
@@ -934,28 +1437,32 @@ def main(argv):
                   f"{'  BLOCKED' if st.get('blocked', {}).get(login) else ''}")
         return 0
     if cmd == "test-notify" and len(argv) > 2:
-        samples = {"info": ("45 minutes left", "timer", 45), "soon": ("15 minutes left", "timer", 15),
-                   "urgent": ("5 minutes left!", "timer", 5), "final": ("Last minute!", "timer", 1),
-                   "over1": ("Time to swap!", "swap", 0), "over2": ("Time for a break!", "break", 0),
-                   "over3": ("Screen time is up for today", "stop", 0), "bonus": ("More screen time!", "bonus", 0)}
+        body = "This is only a test."
+        samples = {"info": ("minutes left", body, "timer", 45, 0.75), "soon": ("minutes left", body, "timer", 15, 0.25),
+                   "urgent": ("minutes left!", body, "timer", 5, 0.08), "final": ("Last minute!", body, "timer", 1, 0.02),
+                   "over1": (*NAGS_TURN[0], "battery", 0, None), "over2": (*NAGS_TURN[1], "battery", 0, None),
+                   "over3": (*NAGS_TURN[2], "battery", 0, None), "bonus": ("You have 1 hour", body, "charged", 0, 1)}
         want = argv[3] if len(argv) > 3 else "info"
         if want != "all" and want not in samples:
             print(f"levels: {' '.join(samples)} all")
             return 2
-        system, conf = System(), load_conf()
+        system, conf, login = System(), load_conf(), argv[2]
         system.media.make_sounds()
+        agent = Agent(conf, system, None, state_path=os.devnull)
         for level in samples if want == "all" else [want]:
-            title, kind, minutes = samples[level]
-            nid = system.notify(argv[2], f"{LEVELS[level][0]} {title}", "This is only a test. It disappears by itself.",
-                                level=level, kind=kind, minutes=minutes)
-            if not nid:
+            title, text, kind, minutes, battery = samples[level]
+            agent.state["notify_id"].pop(login, None)
+            card = conf["cards"] and agent._card(login, title, text, level, kind, minutes, battery, 60 if level == "final" else None)
+            nid = None if card else system.notify(login, f"{LEVELS[level][0]} {title}", text, level=level, kind=kind, minutes=minutes)
+            if not card and not nid:
                 print("failed (is that user logged in to a desktop?)")
                 return 1
-            if conf["sounds"]:
-                system.play(argv[2], level)
-            print(f"sent {level}", flush=True)
+            sound = system.play(login, level) if conf["sounds"] else None
+            print(f"sent {level} as a {'card' if card else 'normal notification'}", flush=True)
             time.sleep(6)
-            system.close(argv[2], nid)
+            system.hide_card(login) if card else system.close(login, nid)
+            if sound:
+                sound.join()
         return 0
     if cmd == "run":
         conf = load_conf()
@@ -970,6 +1477,11 @@ def main(argv):
             system.media.make_sounds()
         except OSError as e:
             log(f"no sounds: {e}")
+        try:
+            if conf["cards"] and not install_extension():
+                log("no GNOME Shell here: using normal notifications")
+        except OSError as e:
+            log(f"can't install the card extension: {e}")
         Agent(conf, system, Api(conf), updater=Updater(conf)).run()
         return 0
     if cmd == "preflight":

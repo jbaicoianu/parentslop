@@ -109,10 +109,14 @@ if [ -n "$APP_ONLY" ]; then
   DEPLOYMENT=$(aws ecs update-service --region "$REGION" --cluster parentslop --service parentslop \
     --force-new-deployment --query 'service.deployments[?status==`PRIMARY`].id | [0]' --output text)
   echo "Deployment $DEPLOYMENT; waiting for it to be up (a few minutes)..."
-  aws ecs wait services-stable --region "$REGION" --cluster parentslop --services parentslop
-  # Stable could also mean ECS gave up and rolled back.
-  STATE=$(aws ecs describe-services --region "$REGION" --cluster parentslop --services parentslop \
-    --query "services[0].deployments[?id=='$DEPLOYMENT' && status=='PRIMARY'].rolloutState | [0]" --output text)
+  # ECS calls it COMPLETED a few minutes after the old copy has stopped. If it gives up it rolls back, and our
+  # deployment is FAILED or no longer the primary one (None).
+  for _ in $(seq "${DEPLOY_CHECKS:-60}"); do
+    STATE=$(aws ecs describe-services --region "$REGION" --cluster parentslop --services parentslop \
+      --query "services[0].deployments[?id=='$DEPLOYMENT' && status=='PRIMARY'].rolloutState | [0]" --output text)
+    [ "$STATE" = IN_PROGRESS ] || break
+    sleep "${DEPLOY_CHECK_EVERY:-10}"
+  done
   if [ "$STATE" != COMPLETED ]; then
     echo "error: the new version isn't running (state: $STATE). See the service's events in ECS." >&2
     exit 1
