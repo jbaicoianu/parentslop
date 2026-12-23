@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'parentslop-v19';
+const CACHE_VERSION = 'parentslop-v20';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -19,6 +19,7 @@ const STATIC_ASSETS = [
   '/tracker/components/ps-admin-currencies.js',
   '/tracker/components/ps-admin-approvals.js',
   '/tracker/components/ps-admin-users.js',
+  '/tracker/components/ps-admin-school.js',
   '/tracker/components/ps-admin-log.js',
   '/tracker/components/ps-admin-feedback.js',
   '/tracker/components/ps-admin-security.js',

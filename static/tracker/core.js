@@ -52,6 +52,7 @@ const _state = {
   mealPlan: [],
   mealLog: [],
   enabledModules: [],
+  schoolBreaks: [], // [{ id, startDate, endDate ('' = open), name }]
 };
 
 // --- StateProxy (backward compat for trackerStore.*.data) --------------------
@@ -428,10 +429,11 @@ function calcStreak(taskId, userId) {
 
   // Walk back to the nearest active day (inclusive)
   const snapToActive = (key) => {
-    if (!isDaily || !activeDays) return key;
-    for (let skipped = 0; skipped < 6; skipped++) {
+    if (!isDaily || (!activeDays && !task.schoolDaysOnly)) return key;
+    // Far enough to cross a summer break
+    for (let skipped = 0; skipped < (task.schoolDaysOnly ? 200 : 6); skipped++) {
       const [ey, em, ed] = key.split("-").map(Number);
-      if (activeDays.includes(new Date(ey, em - 1, ed).getDay())) break;
+      if ((!activeDays || activeDays.includes(new Date(ey, em - 1, ed).getDay())) && (!task.schoolDaysOnly || isSchoolDay(key))) break;
       key = prevKey(key, "day");
     }
     return key;
@@ -864,7 +866,18 @@ function isTaskCompletedThisWeek(taskId, userId) {
   );
 }
 
+// Mirrors lib/school.js: Monday-Friday, outside every break on the family's school calendar.
+function getSchoolBreak(date) {
+  return (_state.schoolBreaks || []).find((b) => b.startDate <= date && (!b.endDate || date <= b.endDate)) || null;
+}
+
+function isSchoolDay(date) {
+  const dow = new Date(`${date}T12:00:00`).getDay();
+  return dow !== 0 && dow !== 6 && !getSchoolBreak(date);
+}
+
 function isTaskScheduledToday(task) {
+  if (task.schoolDaysOnly && !isSchoolDay(dateKey(new Date().toISOString()))) return false;
   if (!task.activeDays || task.activeDays.length === 0) return true;
   return task.activeDays.includes(new Date().getDay());
 }
@@ -1290,6 +1303,13 @@ function _connectSSE() {
       bus.emit("shared-menus:changed");
     });
 
+    _sseSource.addEventListener("school:changed", (e) => {
+      _state.schoolBreaks = JSON.parse(e.data);
+      _cacheState();
+      bus.emit("school:changed");
+      bus.emit("tasks:changed");
+    });
+
     _sseSource.addEventListener("screentime:changed", () => {
       bus.emit("screentime:changed");
     });
@@ -1373,6 +1393,7 @@ function _applyState(data) {
   _state.mealPlan = data.mealPlan || [];
   _state.mealLog = data.mealLog || [];
   _state.enabledModules = data.enabledModules || [];
+  _state.schoolBreaks = data.schoolBreaks || [];
 
   // Attach balances to user objects for backward compat
   for (const u of _state.users) {
@@ -1425,6 +1446,7 @@ async function _loadCachedState() {
     _state.mealPlan = cached.mealPlan || [];
     _state.mealLog = cached.mealLog || [];
     _state.enabledModules = cached.enabledModules || [];
+    _state.schoolBreaks = cached.schoolBreaks || [];
     for (const u of _state.users) {
       u.balances = _state.balances[u.id] || {};
     }
@@ -2182,6 +2204,9 @@ window.tracker = {
   isTaskCompletedThisWeek,
   isTaskCompletedSinceActivation,
   isTaskScheduledToday,
+  isSchoolDay,
+  getSchoolBreak,
+  getSchoolBreaks: () => _state.schoolBreaks || [],
   isTaskPastDeadline,
   activateTransientTask,
   deactivateTransientTask,

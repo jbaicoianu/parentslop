@@ -37,7 +37,7 @@ def sess(login, sid="2", active=True, locked=False, idle=False, cls="user", stat
 
 
 class FakeSystem:
-    def __init__(self, group=("en", "nadia")):
+    def __init__(self, group=("en", "sam")):
         self.group = set(group)
         self.current = []
         self.notes = []       # (login, title, body, replace_id)
@@ -76,7 +76,7 @@ class FakeApi:
 
     def __init__(self, clock):
         self.clock = clock
-        self.people = {"en": {"weekday": 60, "weekend": 90, "warn": [15, 5, 1], "grace": 2}}
+        self.people = {"en": {"weekday": 60, "weekend": 90, "warn": [15, 5, 1], "grace": 2, "mode": "logout"}}
         self.bonus = {}
         self.usage = {}  # (login, date) -> seconds (this computer)
         self.other = {}  # (login, date) -> seconds on other computers
@@ -96,7 +96,8 @@ class FakeApi:
             used = self.usage[key] + self.other.get(key, 0)
             members.append({"login": login, "name": login.title(), "remainingSeconds": allowance + self.bonus.get(key, 0) - used,
                             "deviceSeconds": self.usage[key], "weekdayMinutes": p["weekday"], "weekendMinutes": p["weekend"],
-                            "warnMinutes": p["warn"], "graceMinutes": p["grace"]})
+                            "warnMinutes": p["warn"], "graceMinutes": p["grace"], "mode": p.get("mode"),
+                            "upcoming": p.get("upcoming"), "turn": p["turn"](self, key) if p.get("turn") else None})
         return {"date": date, "members": members}
 
 
@@ -193,7 +194,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.terminated, ["en"])
         self.assertEqual(self.agent.state["states"]["en"], "blocked")
         self.assertEqual(self.pam("en"), 1)
-        self.assertEqual(self.pam("nadia"), 0, "others unaffected")
+        self.assertEqual(self.pam("sam"), 0, "others unaffected")
         self.assertEqual(self.pam("bai"), 0)
 
     def test_relogin_after_logout_gets_short_notice(self):
@@ -288,10 +289,106 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.closed, [])
         self.assertEqual(len(self.sys.on_screen), 1)
 
+    # --- nag mode ---
+
+    def test_nag_mode_reminds_but_never_logs_out_or_blocks(self):
+        self.api.people["en"].update(weekday=10, mode="nag")
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(41 * 60)
+        self.assertEqual(self.sys.terminated, [])
+        self.assertEqual(self.pam("en"), 0)
+        self.assertEqual(self.agent.state["states"]["en"], "over")
+        n = self.titles().count("Screen time is up for today")
+        self.assertIn(n, (6, 7), "a reminder every 5 minutes for 31 minutes")
+        self.sys.current = [sess("en", idle=True)]
+        self.run_for(20 * 60)
+        self.assertEqual(self.titles().count("Screen time is up for today"), n, "no nagging an empty chair")
+
+    def test_unknown_mode_is_nag(self):
+        self.api.people["en"].update(weekday=1, mode=None)
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(20 * 60)
+        self.assertEqual(self.sys.terminated, [])
+
+    def test_switching_to_nag_during_grace_cancels_the_logout(self):
+        self.api.people["en"].update(weekday=1, grace=5)
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(90)
+        self.assertEqual(self.agent.state["states"]["en"], "grace")
+        self.api.people["en"]["mode"] = "nag"
+        self.run_for(15 * 60)
+        self.assertEqual(self.sys.terminated, [])
+        self.assertEqual(self.pam("en"), 0)
+
+    # --- turns ---
+
+    def turn(self, full=600, up_next="Sam", ready_in=1800):
+        """A turn that drains with use and goes on a break at zero."""
+        def make(api, key):
+            left = max(0, full - api.usage[key])
+            at = pst.datetime.datetime.fromtimestamp(self.clock.t + ready_in, pst.datetime.timezone.utc)
+            return {"remainingSeconds": left, "fullSeconds": full, "onBreak": left == 0,
+                    "fullAt": at.isoformat().replace("+00:00", "Z"), "upNext": up_next}
+        return make
+
+    def test_turn_runs_out_before_the_day(self):
+        self.api.people["en"].update(weekday=240, mode="nag", turn=self.turn())
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(6 * 60)
+        self.assertEqual(self.titles()[-1], "Your turn is almost up")
+        self.assertIn("Then it's Sam's turn", self.sys.notes[-1][2])
+        self.run_for(5 * 60)
+        self.assertEqual(self.titles()[-1], "Time to swap! Sam's turn")
+        self.assertEqual(self.agent.state["states"]["en"], "over")
+        # Recharged: the server hands out a full turn again.
+        self.api.people["en"]["turn"] = self.turn(full=3600)
+        self.run_for(65)
+        self.assertEqual(self.titles()[-1], "More screen time!")
+        self.assertEqual(self.sys.terminated, [])
+
+    def test_break_blocks_in_logout_mode_with_its_own_message(self):
+        self.api.people["en"].update(weekday=240, turn=self.turn(full=60))
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(70 + 125)
+        self.assertEqual(self.sys.terminated, ["en"])
+        self.assertEqual(self.pam("en"), 1)
+        self.assertIn("recharging", self.agent.state["message"]["en"])
+        self.api.people["en"]["turn"] = self.turn(full=3600)
+        self.run_for(65)
+        self.assertEqual(self.pam("en"), 0, "back in once recharged")
+
+    def test_break_ends_offline_and_long_offline_ignores_turns(self):
+        self.api.people["en"].update(weekday=240, mode="nag", turn=self.turn(full=60, ready_in=300))
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(130)
+        self.assertEqual(self.agent.remaining("en"), 0)
+        self.sys.current = []
+        self.run_for(5)
+        self.api.down = True
+        self.run_for(310)
+        self.assertGreater(self.agent.remaining("en"), 0, "recharged at the announced time")
+        self.sys.current = [sess("en")]
+        self.run_for(10 * 60)
+        self.assertGreater(self.agent.remaining("en"), 3600, "only the day counts after 10 minutes offline")
+
+    def test_offline_next_day_uses_announced_allowance(self):
+        self.api.people["en"]["upcoming"] = {"2026-11-19": 7200}
+        self.agent.tick()
+        self.api.down = True
+        self.clock.date = "2026-11-19"
+        self.agent.tick()
+        self.assertEqual(self.agent.remaining("en"), 7200)
+
     # --- safety ---
 
     def test_never_touches_accounts_outside_the_group(self):
-        self.sys.group = {"nadia"}
+        self.sys.group = {"sam"}
         self.api.people["en"]["weekday"] = 0
         self.agent.tick()
         self.sys.current = [sess("en")]
@@ -371,6 +468,95 @@ class AgentTest(unittest.TestCase):
         self.run_for(5)
         self.assertEqual(self.pam("en"), 0)
         self.assertLess(self.agent.state["used"].get("en", 0), 10)
+
+
+class UpdateTest(unittest.TestCase):
+    """Real ssh-keygen signatures with a throwaway key; a small script stands in for the new agent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.key = self.make_key("key")
+        with open(self.key + ".pub") as f:
+            pub = " ".join(f.read().split()[:2])
+        self.signers = os.path.join(d, "signers")
+        with open(self.signers, "w") as f:
+            f.write(f'parentslop-release namespaces="parentslop-screentime" {pub}\n')
+        self.path = os.path.join(d, "agent")
+        with open(self.path, "w") as f:
+            f.write("old")
+        self.clock = Clock()
+        self.files = {}
+        self.updater = pst.Updater({"auto_update": True, "server": "x"}, path=self.path, signers=self.signers, version="5",
+                                   clock=self.clock, fetch=lambda name: self.files[name])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_key(self, name):
+        p = os.path.join(self.tmp.name, name)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", p], check=True)
+        return p
+
+    def publish(self, version=6, key=None, namespace="parentslop-screentime", body="import sys\nsys.exit(0)\n"):
+        code = f'VERSION = "{version}"\n{body}'.encode()
+        sig = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key or self.key, "-n", namespace],
+                             input=code, capture_output=True, check=True).stdout
+        self.files = {"parentslop-screentime": code, "parentslop-screentime.sig": sig}
+
+    def content(self):
+        with open(self.path) as f:
+            return f.read()
+
+    def assert_refused(self, why, available=6):
+        self.assertFalse(self.updater.run(available))
+        self.assertIn(why, self.updater.error)
+        self.assertEqual(self.content(), "old")
+        self.assertEqual([f for f in os.listdir(self.tmp.name) if ".new" in f], [], "nothing left behind")
+
+    def test_installs_a_signed_newer_version(self):
+        self.publish()
+        self.assertTrue(self.updater.run(6))
+        self.assertIn('VERSION = "6"', self.content())
+        self.assertTrue(os.access(self.path, os.X_OK))
+        with open(self.path + ".prev") as f:
+            self.assertEqual(f.read(), "old")
+
+    def test_refuses_tampered_or_wrongly_signed_files(self):
+        self.publish()
+        self.files["parentslop-screentime"] += b"# extra\n"
+        self.assert_refused("signature")
+        for kw in ({"key": self.make_key("other")}, {"namespace": "file"}):
+            self.updater.retry_at = 0
+            self.publish(**kw)
+            self.assert_refused("signature")
+
+    def test_refuses_an_old_signed_version_offered_as_new(self):
+        self.publish(version=5)
+        self.assert_refused("not newer", available=99)
+
+    def test_refuses_a_version_that_does_not_run(self):
+        self.publish(body="import nonexistent_module\n")
+        self.assert_refused("doesn't run here")
+
+    def test_leaves_things_alone_and_retries_hourly(self):
+        for available in (None, 5, "6"):
+            self.assertFalse(self.updater.run(available))
+        self.assert_refused("parentslop-screentime")  # download fails
+        self.publish()
+        self.assertFalse(self.updater.run(6), "waits before trying again")
+        self.clock.t += 3601
+        self.assertTrue(self.updater.run(6))
+        self.assertEqual(self.updater.error, "")
+
+    def test_can_be_turned_off(self):
+        self.publish()
+        self.updater.conf["auto_update"] = False
+        self.assertFalse(self.updater.run(6))
+
+    def test_the_shipped_agent_is_signed(self):
+        r = subprocess.run([os.path.join(HERE, "release.sh"), "--check"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class ParseTest(unittest.TestCase):

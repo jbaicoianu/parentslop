@@ -2,6 +2,12 @@
 // Kids see their own time left and their week. Parents see every kid: time left, who's on which computer,
 // quick bonus buttons, settings, and the Computers list (add one to get its install command).
 // Data: /api/screentime/state, refreshed on the "screentime:changed" SSE event.
+// What they can say they're doing on a break. Speeds live in lib/screentime.js (ACTIVITIES).
+const BREAK_ACTIVITIES = [
+  ["outside", "\u{1F333} Outside"], ["reading", "\u{1F4D6} Reading"], ["making", "\u{1F3A8} Making something"],
+  ["chores", "\u{1F9F9} Chores"], ["other", "\u{1F9E9} Something else"], ["screen", "\u{1F4FA} TV / other screen"],
+];
+
 class PsScreentime extends HTMLElement {
   constructor() {
     super();
@@ -77,6 +83,12 @@ class PsScreentime extends HTMLElement {
     } else if (act === "undo") {
       await this._api(`/api/screentime/adjustments/${id}`, "DELETE");
       this._load();
+    } else if (act === "activity") {
+      await this._api(`/api/screentime/members/${id}/activity`, "POST", { activity: el.dataset.activity });
+      this._load();
+    } else if (act === "end-break") {
+      await this._api(`/api/screentime/members/${id}/end-break`, "POST", {});
+      this._load();
     } else if (act === "settings") {
       this._open.has(id) ? this._open.delete(id) : this._open.add(id);
       this.render();
@@ -108,6 +120,8 @@ class PsScreentime extends HTMLElement {
         loginName: v("loginName").trim(),
         warnMinutes: v("warnMinutes").split(/[ ,]+/).filter(Boolean).map(Number),
         graceMinutes: Math.round(Number(v("graceMinutes") || 0)),
+        mode: v("mode"),
+        ...Object.fromEntries(["turnMinutes", "rechargeFast", "rechargeNormal", "rechargeSlow"].map((n) => [n, Math.round(Number(v(n) || 0))])),
       };
       if (await this._api(`/api/screentime/members/${f.dataset.id}`, "PUT", body)) {
         this._open.delete(f.dataset.id);
@@ -164,6 +178,7 @@ class PsScreentime extends HTMLElement {
     const where = this._esc(l.deviceName);
     if (l.state === "grace" && l.graceEndsAt) return `<span class="badge bad">Logging out of ${where} in <b data-until="${this._esc(l.graceEndsAt)}"></b></span>`;
     if (l.state === "grace" || l.state === "blocked") return `<span class="badge bad">Logging out of ${where}</span>`;
+    if (l.state === "over") return `<span class="badge bad">Still on ${where} · over time</span>`;
     if (l.state === "warning") return `<span class="badge warn">On ${where} · almost out</span>`;
     return `<span class="badge on">On ${where} now</span>`;
   }
@@ -187,7 +202,37 @@ class PsScreentime extends HTMLElement {
   _big(t) {
     if (t.allowanceSeconds == null) return `<div class="big muted">No limit</div>`;
     if (t.remainingSeconds <= 0) return `<div class="big bad">Time's up</div>`;
-    return `<div class="big ${t.remainingSeconds <= 15 * 60 ? "warn" : ""}">${this._dur(t.remainingSeconds)} <span class="unit">left</span></div>`;
+    return `<div class="big ${t.remainingSeconds <= 15 * 60 ? "warn" : ""}">${this._dur(t.remainingSeconds)} <span class="unit">left today</span></div>`;
+  }
+
+  _clock(iso) { return new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); }
+
+  /** Their current turn: how much is left, or when the break ends, and what they're doing on it. */
+  _turn(p) {
+    const t = p.turn;
+    if (!t || p.today.remainingSeconds <= 0) return "";
+    const id = this._esc(p.id);
+    const pct = Math.min(100, (t.remainingSeconds / t.fullSeconds) * 100);
+    const full = t.remainingSeconds >= t.fullSeconds;
+    const speed = { fast: "recharging fast", normal: "recharging", slow: "recharging slowly" }[t.speed];
+    const text = t.onBreak ? `<b>On a break</b> until about ${this._clock(t.fullAt)} <span class="muted">(${speed})</span>`
+      : `<b>${this._dur(t.remainingSeconds)}</b> left in this turn${full ? "" : ` <span class="muted">(full again about ${this._clock(t.fullAt)} if resting)</span>`}`;
+    const pick = full ? "" : `<div class="row wrap acts">${BREAK_ACTIVITIES.map(([key, label]) =>
+      `<button data-act="activity" data-id="${id}" data-activity="${key}" class="${t.activity === key ? "picked" : ""}" aria-pressed="${t.activity === key}">${label}</button>`).join("")}</div>
+      ${t.activity ? "" : `<p class="small muted">Say what you're doing instead: outside, reading, making things and chores recharge fastest.</p>`}`;
+    return `<div class="turn">
+      <div class="row between small"><span>${text}</span>${this._data.isAdmin && !full ? `<button class="link" data-act="end-break" data-id="${id}">Recharge now</button>` : ""}</div>
+      <div class="meter thin"><div class="fill ${t.onBreak ? "charging" : "turnfill"}" style="width:${pct.toFixed(1)}%"></div></div>
+      ${pick}
+    </div>`;
+  }
+
+  /** Who could play now. Kids see this too: it's how they know when to swap. */
+  _turnsCard() {
+    const turns = this._data.turns || [];
+    if (turns.length < 2) return "";
+    return `<div class="card"><h3>Whose turn?</h3><ul class="list">${turns.map((t) => `<li><b class="grow">${this._esc(t.name)}</b>
+      <span class="small ${!t.doneToday && !t.turn.onBreak ? "on-text" : "muted"}">${t.doneToday ? "Done for today" : t.turn.onBreak ? `On a break until about ${this._clock(t.turn.fullAt)}` : `Can play: ${this._dur(t.turn.remainingSeconds)}`}</span></li>`).join("")}</ul></div>`;
   }
 
   _week(p) {
@@ -212,12 +257,17 @@ class PsScreentime extends HTMLElement {
       <label class="check"><input type="checkbox" name="enabled" ${s.enabled ? "checked" : ""}> Limit ${this._esc(p.name)}'s screen time</label>
       <div class="grid">
         <label>School days (Mon–Fri)<span class="hm"><input name="weekdayH" type="number" min="0" max="24" value="${h(s.weekdayMinutes)}"> h <input name="weekdayM" type="number" min="0" max="59" value="${mm(s.weekdayMinutes)}"> m</span></label>
-        <label>Weekends<span class="hm"><input name="weekendH" type="number" min="0" max="24" value="${h(s.weekendMinutes)}"> h <input name="weekendM" type="number" min="0" max="59" value="${mm(s.weekendMinutes)}"> m</span></label>
+        <label>Weekends and days off<span class="hm"><input name="weekendH" type="number" min="0" max="24" value="${h(s.weekendMinutes)}"> h <input name="weekendM" type="number" min="0" max="59" value="${mm(s.weekendMinutes)}"> m</span></label>
         <label>Computer login<input name="loginName" value="${this._esc(s.loginName)}" placeholder="e.g. ${this._esc((p.name || "kid").toLowerCase().replace(/[^a-z0-9]/g, ""))}" autocapitalize="off" spellcheck="false"></label>
         <label>Warn at (minutes left)<input name="warnMinutes" value="${this._esc(s.warnMinutes.join(", "))}" placeholder="15, 5, 1"></label>
+        <label>When time runs out<select name="mode"><option value="nag" ${s.mode === "nag" ? "selected" : ""}>Remind them (no logout)</option><option value="logout" ${s.mode === "logout" ? "selected" : ""}>Log them out</option></select></label>
+        <label>Longest turn before a break (min, 0 = no turns)<input name="turnMinutes" type="number" min="0" max="720" value="${s.turnMinutes}"></label>
+        <label>Full recharge: outside, reading, making, chores (min)<input name="rechargeFast" type="number" min="0" max="720" value="${s.rechargeFast}"></label>
+        <label>Full recharge: something else (min)<input name="rechargeNormal" type="number" min="0" max="720" value="${s.rechargeNormal}"></label>
+        <label>Full recharge: TV, or didn't say (min)<input name="rechargeSlow" type="number" min="0" max="720" value="${s.rechargeSlow}"></label>
         <label>Grace before logout (min)<input name="graceMinutes" type="number" min="0" max="30" value="${s.graceMinutes}"></label>
       </div>
-      <p class="small muted">The computer login is their Linux username on the family computer. When time runs out they get the grace period to save their work, then they're logged out and can't log back in until tomorrow (or until you add time).</p>
+      <p class="small muted">The computer login is their Linux username on the family computer. "Remind them" shows a reminder every few minutes while they keep playing. "Log them out" gives them the grace period to save their work, then logs them out and keeps them out until they have time again. Days off come from Admin › School.</p>
       <div class="row end"><button type="button" class="ghost" data-act="settings" data-id="${this._esc(p.id)}">Cancel</button><button type="submit" class="primary">Save</button></div>
     </form>`;
   }
@@ -245,6 +295,7 @@ class PsScreentime extends HTMLElement {
       </div>
       ${this._meter(t)}
       <div class="row between small"><span>${this._summary(t)}</span>${admin ? `<button class="link" data-act="settings" data-id="${id}">${this._open.has(p.id) ? "Close settings" : "Settings"}</button>` : ""}</div>
+      ${this._turn(p)}
       ${devices}
       ${noLogin}
       ${!admin && t.remainingSeconds != null && t.remainingSeconds <= 0 ? `<p class="small muted">Ask a parent if you need more time.</p>` : ""}
@@ -265,13 +316,19 @@ class PsScreentime extends HTMLElement {
     </div>`;
   }
 
+  _fetchCommand() {
+    const files = ["parentslop-screentime", "parentslop-screentime.service", "release-signers", "install.sh"];
+    return [
+      "mkdir -p /tmp/parentslop-screentime && cd /tmp/parentslop-screentime",
+      `for f in ${files.join(" ")}; do curl -fsSLO ${location.origin}/screentime-agent/$f; done`,
+    ];
+  }
+
   _installCommand(token) {
     const origin = location.origin;
     const logins = (this._data?.people || []).filter((p) => p.settings.enabled && p.settings.loginName).map((p) => p.settings.loginName);
-    const files = ["parentslop-screentime", "parentslop-screentime.service", "install.sh"];
     return [
-      "mkdir -p /tmp/parentslop-screentime && cd /tmp/parentslop-screentime",
-      `for f in ${files.join(" ")}; do curl -fsSLO ${origin}/screentime-agent/$f; done`,
+      ...this._fetchCommand(),
       `sudo bash install.sh --server ${origin} --token ${token} ${logins.join(" ") || "KID_LOGIN"}`,
     ].join("\n");
   }
@@ -279,9 +336,13 @@ class PsScreentime extends HTMLElement {
   _devicesCard() {
     const d = this._data;
     const nd = this._newDevice;
+    const outdated = d.devices.some((c) => c.outdated) ? `<div class="token">
+        <p><b>A computer needs the new agent.</b> Until then it doesn't remind or limit anyone who's set to "Remind them". Run this on it as an admin (it keeps its settings). After this one it updates itself.</p>
+        <pre id="update-cmd">${this._esc(this._fetchCommand().concat("sudo bash install.sh").join("\n"))}</pre>
+        <div class="row end"><button data-act="copy" data-target="update-cmd">Copy</button></div></div>` : "";
     const list = d.devices.length ? `<ul class="list">${d.devices.map((c) => `
       <li><div class="grow"><b>${this._esc(c.name)}</b>${c.hostname && c.hostname !== c.name ? ` <span class="muted small">(${this._esc(c.hostname)})</span>` : ""}
-        <div class="small ${c.online ? "on-text" : "muted"}">${c.online ? "● Online" : `Last report: ${this._ago(c.lastSeenAt)}`}</div></div>
+        <div class="small ${c.online ? "on-text" : "muted"}">${c.online ? "● Online" : `Last report: ${this._ago(c.lastSeenAt)}`}${c.agentVersion ? ` · agent v${c.agentVersion}` : ""}</div>${c.updateError ? `<div class="small warn-text">Couldn't update itself: ${this._esc(c.updateError)}</div>` : ""}</div>
         <button class="ghost small-btn" data-act="remove-device" data-id="${this._esc(c.id)}" data-name="${this._esc(c.name)}">Remove</button></li>`).join("")}</ul>`
       : `<p class="muted small">No computers yet. Add the kids' computer to start enforcing.</p>`;
     const token = nd ? `<div class="token">
@@ -293,6 +354,7 @@ class PsScreentime extends HTMLElement {
     return `<div class="card">
       <h3>Computers</h3>
       ${list}
+      ${outdated}
       ${token}
       <form class="row add" data-form="add-device">
         <input name="name" placeholder="Computer name (e.g. Kidputer)" maxlength="60" aria-label="Computer name">
@@ -309,7 +371,7 @@ class PsScreentime extends HTMLElement {
     else {
       const people = d.people.length ? d.people.map((p) => this._personCard(p, d.isAdmin)).join("")
         : `<div class="card"><p class="muted">${d.isAdmin ? "No kids in the family yet (Admin › Users)." : "No screen time info."}</p></div>`;
-      body = `${people}${d.isAdmin ? this._devicesCard() : ""}`;
+      body = `${people}${this._turnsCard()}${d.isAdmin ? this._devicesCard() : ""}`;
     }
     this.shadowRoot.innerHTML = `
       <style>
@@ -338,6 +400,13 @@ class PsScreentime extends HTMLElement {
         .fill { height: 100%; background: var(--success); border-radius: 999px; transition: width 300ms ease-out; }
         .fill.warn { background: #fbbf24; }
         .fill.bad { background: var(--danger); }
+        .turn { margin-top: 12px; padding-top: 10px; border-top: 1px solid #22243a; }
+        .meter.thin { height: 6px; }
+        .fill.turnfill { background: var(--accent-strong); }
+        .fill.charging { background: #fbbf24; }
+        .acts { margin-top: 8px; }
+        .acts button { font-size: 0.8rem; padding: 6px 10px; }
+        .acts .picked { background: var(--accent-soft); border-color: var(--accent-strong); color: var(--accent); }
         .plus { color: #7ee2a0; }
         .minus { color: #ff9aab; }
         .badge { display: inline-block; font-size: 0.74rem; padding: 2px 8px; border-radius: 999px; margin-top: 2px; }
@@ -356,7 +425,7 @@ class PsScreentime extends HTMLElement {
         button.minus-btn { color: #ff9aab; }
         button.small-btn { padding: 4px 10px; font-size: 0.78rem; }
         button.x { all: unset; cursor: pointer; color: var(--muted); padding: 0 4px; }
-        input { font: inherit; font-size: 0.85rem; padding: 7px 9px; border-radius: 9px; border: 1px solid #2b2e45; background: #0d0e16; color: var(--text); min-width: 0; }
+        input, select { font: inherit; font-size: 0.85rem; padding: 7px 9px; border-radius: 9px; border: 1px solid #2b2e45; background: #0d0e16; color: var(--text); min-width: 0; }
         .quick { margin-top: 10px; }
         .custom { display: flex; gap: 6px; flex: 1 1 260px; min-width: 0; }
         .custom input[name=minutes] { width: 78px; flex: none; }
@@ -384,7 +453,7 @@ class PsScreentime extends HTMLElement {
         code { font-size: 0.75rem; }
         @media (max-width: 480px) { .big { font-size: 1.35rem; } .custom { flex-basis: 100%; } }
       </style>
-      <div class="head"><h1>Screen Time</h1><span class="muted small">${new Date().toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}</span></div>
+      <div class="head"><h1>Screen Time</h1><span class="muted small">${new Date().toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}${d?.dayOff ? ` · ${this._esc(d.dayOff)}` : ""}</span></div>
       ${this._flash ? `<div class="flash">${this._esc(this._flash)}</div>` : ""}
       ${body}
     `;

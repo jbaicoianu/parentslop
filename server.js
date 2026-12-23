@@ -10,6 +10,7 @@ const eventLog = require("./lib/event-log");
 const projectsModule = require("./lib/projects");
 const sharedMenusModule = require("./lib/shared-menus");
 const screentimeModule = require("./lib/screentime");
+const schoolModule = require("./lib/school");
 const { initFieldVersionsTable, buildFields, updateFieldVersions, clearFieldVersions, applyEvent, EVENT_TABLES, PK_COL, BALANCE_TABLES } = require("./lib/apply-event");
 
 const CRSQLITE_EXT = path.join(__dirname, "node_modules/@vlcn.io/crsqlite/dist/crsqlite");
@@ -297,17 +298,27 @@ function initDb() {
 
   // Migrate: add paused_at + elapsed_before_pause columns for timer sync
   try { db.prepare("SELECT paused_at FROM worklog_entries LIMIT 1").get(); } catch {
-    if (isCrr('worklog_entries')) db.exec("SELECT crsql_begin_alter('worklog_entries')");
+    const crr = isCrr('worklog_entries'); // before begin_alter, which drops the triggers it looks for
+    if (crr) db.exec("SELECT crsql_begin_alter('worklog_entries')");
     db.exec("ALTER TABLE worklog_entries ADD COLUMN paused_at TEXT");
     db.exec("ALTER TABLE worklog_entries ADD COLUMN elapsed_before_pause REAL DEFAULT 0");
-    if (isCrr('worklog_entries')) db.exec("SELECT crsql_commit_alter('worklog_entries')");
+    if (crr) db.exec("SELECT crsql_commit_alter('worklog_entries')");
   }
 
   // Migrate: add deadline column for daily task deadlines
   try { db.prepare("SELECT deadline FROM tasks LIMIT 1").get(); } catch {
-    if (isCrr('tasks')) db.exec("SELECT crsql_begin_alter('tasks')");
+    const crr = isCrr('tasks'); // before begin_alter, which drops the triggers it looks for
+    if (crr) db.exec("SELECT crsql_begin_alter('tasks')");
     db.exec("ALTER TABLE tasks ADD COLUMN deadline TEXT DEFAULT ''");
-    if (isCrr('tasks')) db.exec("SELECT crsql_commit_alter('tasks')");
+    if (crr) db.exec("SELECT crsql_commit_alter('tasks')");
+  }
+
+  // Migrate: tasks that only apply on school days (see lib/school.js)
+  try { db.prepare("SELECT school_days_only FROM tasks LIMIT 1").get(); } catch {
+    const crr = isCrr('tasks'); // before begin_alter, which drops the triggers it looks for
+    if (crr) db.exec("SELECT crsql_begin_alter('tasks')");
+    db.exec("ALTER TABLE tasks ADD COLUMN school_days_only INTEGER DEFAULT 0");
+    if (crr) db.exec("SELECT crsql_commit_alter('tasks')");
   }
 
   // Repair stale CRR triggers: if a column was added without crsql_begin_alter/commit_alter,
@@ -432,6 +443,9 @@ function initDb() {
   // Screen time (daily allowances enforced by the agent on the family computer)
   screentimeModule.initScreentimeSchema(db);
 
+  // School calendar (days off: weekend screen time, no school-day tasks)
+  schoolModule.initSchoolSchema(db);
+
   // --- Event log: field_versions table (LWW version tracking) ---
   initFieldVersionsTable(db);
 }
@@ -488,7 +502,8 @@ const FAMILY_SNAPSHOT_TABLES = [
   "meal_options", "meal_votes", "meal_plan", "meal_log",
   "project_tracks", "projects", "project_members", "project_tasks", "project_picks",
   "shared_menus", "shared_menu_participants", "shared_menu_items", "shared_menu_comments", "shared_menu_claims",
-  "screentime_settings", "screentime_usage", "screentime_adjustments", "screentime_devices",
+  "screentime_settings", "screentime_usage", "screentime_adjustments", "screentime_devices", "screentime_turns",
+  "school_breaks",
   "user_balances", "field_versions",
 ];
 
@@ -1282,7 +1297,7 @@ function taskRowToObj(row) {
     activeDays: jsonOrDefault(row.active_days, []), multiUser: !!row.multi_user,
     maxPayout: jsonOrDefault(row.max_payout, null), isPenalty: !!row.is_penalty,
     requiresApproval: !!row.requires_approval, lastActivatedAt: row.last_activated_at,
-    deadline: row.deadline || null,
+    deadline: row.deadline || null, schoolDaysOnly: !!row.school_days_only,
     archived: !!row.archived, createdAt: row.created_at,
   };
 }
@@ -1444,12 +1459,15 @@ function calcStreakServer(familyId, taskId, userId, offsetMin) {
   const activeDays = jsonOrDefault(task.active_days, []);
   const hasActiveDays = activeDays.length > 0;
 
-  // Walk back to the nearest active day (inclusive)
+  const schoolOnly = !!task.school_days_only;
+  const breaks = schoolOnly ? schoolModule.listBreaks(db, familyId) : [];
+
+  // Walk back to the nearest active day (inclusive); far enough to cross a summer break
   const snapToActive = (key) => {
-    if (!isDaily || !hasActiveDays) return key;
-    for (let skipped = 0; skipped < 6; skipped++) {
+    if (!isDaily || (!hasActiveDays && !schoolOnly)) return key;
+    for (let skipped = 0; skipped < (schoolOnly ? 200 : 6); skipped++) {
       const [ey, em, ed] = key.split("-").map(Number);
-      if (activeDays.includes(new Date(ey, em - 1, ed).getDay())) break;
+      if ((!hasActiveDays || activeDays.includes(new Date(ey, em - 1, ed).getDay())) && (!schoolOnly || schoolModule.isSchoolDay(breaks, key))) break;
       key = prevKeyServer(key, "day");
     }
     return key;
@@ -1538,7 +1556,7 @@ app.get("/api/state", requireFamilyAuth, (req, res) => {
   let enabledModules = [];
   try { enabledModules = JSON.parse(modulesRow?.value || "[]"); } catch {}
 
-  res.json({ users, tasks, currencies, completions, shopItems, redemptions, jobClaims, worklog, balances, balanceAdjustments, mealOptions, mealVotes, mealPlan, mealLog, enabledModules });
+  res.json({ users, tasks, currencies, completions, shopItems, redemptions, jobClaims, worklog, balances, balanceAdjustments, mealOptions, mealVotes, mealPlan, mealLog, enabledModules, schoolBreaks: schoolModule.listBreaks(db, fid) });
 });
 
 // --- Typed API: Config CRUD --------------------------------------------------
@@ -1569,16 +1587,16 @@ app.post("/api/tasks", requireFamilyAuth, requireAdmin, async (req, res) => {
     max_payout: t.maxPayout ? JSON.stringify(t.maxPayout) : null,
     is_penalty: t.isPenalty ? 1 : 0, requires_approval: t.requiresApproval ? 1 : 0,
     last_activated_at: t.lastActivatedAt || null, deadline: t.deadline || '',
-    archived: 0, created_at: now,
+    school_days_only: t.schoolDaysOnly ? 1 : 0, archived: 0, created_at: now,
   };
-  db.prepare(`INSERT INTO tasks (id, family_id, name, description, recurrence, available, category, pay_type, rewards, streak_bonus, timer_bonus, bonus_criteria, assigned_users, required_tags, active_days, multi_user, max_payout, is_penalty, requires_approval, last_activated_at, deadline, archived, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  db.prepare(`INSERT INTO tasks (id, family_id, name, description, recurrence, available, category, pay_type, rewards, streak_bonus, timer_bonus, bonus_criteria, assigned_users, required_tags, active_days, multi_user, max_payout, is_penalty, requires_approval, last_activated_at, deadline, school_days_only, archived, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(id, rowData.family_id, rowData.name, rowData.description, rowData.recurrence,
     rowData.available, rowData.category, rowData.pay_type, rowData.rewards,
     rowData.streak_bonus, rowData.timer_bonus, rowData.bonus_criteria,
     rowData.assigned_users, rowData.required_tags, rowData.active_days,
     rowData.multi_user, rowData.max_payout, rowData.is_penalty,
-    rowData.requires_approval, rowData.last_activated_at, rowData.deadline,
+    rowData.requires_approval, rowData.last_activated_at, rowData.deadline, rowData.school_days_only,
     rowData.archived, rowData.created_at);
   emitEvent(req.familyId, "tasks", id, "insert", rowData);
 
@@ -1611,16 +1629,17 @@ app.put("/api/tasks/:id", requireFamilyAuth, requireAdmin, async (req, res) => {
     requires_approval: (t.requiresApproval !== undefined ? t.requiresApproval : existing.requires_approval) ? 1 : 0,
     last_activated_at: t.lastActivatedAt !== undefined ? t.lastActivatedAt : existing.last_activated_at,
     deadline: t.deadline !== undefined ? (t.deadline || '') : existing.deadline,
+    school_days_only: (t.schoolDaysOnly !== undefined ? t.schoolDaysOnly : existing.school_days_only) ? 1 : 0,
     archived: (t.archived !== undefined ? t.archived : existing.archived) ? 1 : 0,
   };
-  db.prepare(`UPDATE tasks SET name = ?, description = ?, recurrence = ?, available = ?, category = ?, pay_type = ?, rewards = ?, streak_bonus = ?, timer_bonus = ?, bonus_criteria = ?, assigned_users = ?, required_tags = ?, active_days = ?, multi_user = ?, max_payout = ?, is_penalty = ?, requires_approval = ?, last_activated_at = ?, deadline = ?, archived = ? WHERE id = ? AND family_id = ?`
+  db.prepare(`UPDATE tasks SET name = ?, description = ?, recurrence = ?, available = ?, category = ?, pay_type = ?, rewards = ?, streak_bonus = ?, timer_bonus = ?, bonus_criteria = ?, assigned_users = ?, required_tags = ?, active_days = ?, multi_user = ?, max_payout = ?, is_penalty = ?, requires_approval = ?, last_activated_at = ?, deadline = ?, school_days_only = ?, archived = ? WHERE id = ? AND family_id = ?`
   ).run(updatedFields.name, updatedFields.description, updatedFields.recurrence,
     updatedFields.available, updatedFields.category, updatedFields.pay_type,
     updatedFields.rewards, updatedFields.streak_bonus, updatedFields.timer_bonus,
     updatedFields.bonus_criteria, updatedFields.assigned_users, updatedFields.required_tags,
     updatedFields.active_days, updatedFields.multi_user, updatedFields.max_payout,
     updatedFields.is_penalty, updatedFields.requires_approval, updatedFields.last_activated_at,
-    updatedFields.deadline, updatedFields.archived, req.params.id, req.familyId);
+    updatedFields.deadline, updatedFields.school_days_only, updatedFields.archived, req.params.id, req.familyId);
   emitEvent(req.familyId, "tasks", req.params.id, "update", updatedFields);
 
   // When lastActivatedAt changes (task reactivation), clear old job claims
@@ -2702,6 +2721,9 @@ projectsModule.registerProjects({ app, db: { prepare: (...a) => db.prepare(...a)
 // Also serves the guest page at /m/<token>, with link-preview (Open Graph) tags for that menu.
 sharedMenusModule.registerSharedMenus({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, getSession, rateLimit,
   sharePagePath: path.join(__dirname, "static", "shared-menu.html") });
+
+// --- School calendar ------------------------------------------------------------
+schoolModule.registerSchool({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, requireAdmin });
 
 // --- Screen time (allowances enforced by the agent on the family computer) -------
 screentimeModule.registerScreentime({ app, db: { prepare: (...a) => db.prepare(...a), transaction: (fn) => db.transaction(fn) }, emitEvent, broadcastSSE, requireFamilyAuth, requireAdmin, rateLimit });

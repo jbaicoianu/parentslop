@@ -70,7 +70,7 @@ class PsAdminTasks extends HTMLElement {
               <div class="task-item-info">
                 <div class="task-item-name">${t.name}${t.recurrence === "transient" ? (t.available ? ' <span style="color:var(--success);font-size:0.72rem;font-weight:600">● active</span>' : ' <span style="color:var(--muted);font-size:0.72rem">○ inactive</span>') : ""}</div>
                 <div class="task-item-meta">
-                  ${t.recurrence}${t.activeDays?.length ? " (" + t.activeDays.map(d => ["Su","Mo","Tu","We","Th","Fr","Sa"][d]).join(",") + ")" : ""} · ${t.category === "jobboard" ? "job board" : "routine"} · ${this._rewardText(t)}
+                  ${t.recurrence}${t.activeDays?.length ? " (" + t.activeDays.map(d => ["Su","Mo","Tu","We","Th","Fr","Sa"][d]).join(",") + ")" : ""}${t.schoolDaysOnly && t.recurrence === "daily" ? " (school days)" : ""} · ${t.category === "jobboard" ? "job board" : "routine"} · ${this._rewardText(t)}
                   ${t.payType === "hourly" ? "· hourly" : ""}
                   ${t.maxPayout ? `· max ${this._rewardTextFromHash(t.maxPayout)}` : ""}
                   ${t.multiUser === false ? "· single" : ""}
@@ -436,6 +436,10 @@ class PsAdminTasks extends HTMLElement {
                   `<button type="button" class="day-toggle${activeDays.length === 0 || activeDays.includes(i) ? " active" : ""}" data-day="${i}">${label}</button>`
                 ).join("")}
               </div>
+              <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+                <input type="checkbox" id="f-school-days" style="width:auto" ${task?.schoolDaysOnly ? "checked" : ""} />
+                School days only (skips weekends and breaks from Admin › School)
+              </label>
             </div>
           </div>
 
@@ -889,11 +893,13 @@ class PsAdminTasks extends HTMLElement {
           checked.push(parseInt(btn.dataset.day));
         });
         data.activeDays = (checked.length === 7 || checked.length === 0) ? [] : checked.sort();
+        data.schoolDaysOnly = !!s.getElementById("f-school-days")?.checked;
         // Deadline (only meaningful for daily)
         const deadlineVal = s.getElementById("f-deadline")?.value || "";
         data.deadline = deadlineVal || null;
       } else {
         data.activeDays = [];
+        data.schoolDaysOnly = false;
         data.deadline = null;
       }
 

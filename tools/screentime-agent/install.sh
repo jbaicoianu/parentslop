@@ -5,13 +5,14 @@
 #   sudo ./install.sh LOGIN...          add more kids' logins (keeps the existing config)
 #   sudo ./install.sh --uninstall       remove everything (PAM lines, service, files, group)
 #
-# LOGIN is each kid's Linux username (e.g. en nadia). They're added to the local "screentime" group: only
+# LOGIN is each kid's Linux username (e.g. alex sam). They're added to the local "screentime" group: only
 # accounts in that group are ever counted, blocked or logged out. Each person's daily allowance and their
 # login name are set in ParentSlop > Screen Time; the token comes from the Computers section there.
 #
 # What it does:
 #   /usr/local/sbin/parentslop-screentime     the agent (Python 3, standard library only)
 #   /etc/parentslop-screentime.conf           server + token (root only)
+#   /etc/parentslop-screentime.signers        public key that automatic updates must be signed with
 #   parentslop-screentime.service             runs the agent as root
 #   /etc/pam.d/{gdm-password,gdm-autologin,gdm-fingerprint,xrdp-sesman,login,sshd}
 #       two account lines after "@include common-account" (between BEGIN/END markers): people in the
@@ -21,6 +22,7 @@ set -euo pipefail
 
 BIN=/usr/local/sbin/parentslop-screentime
 CONF=/etc/parentslop-screentime.conf
+SIGNERS=/etc/parentslop-screentime.signers
 UNIT=/etc/systemd/system/parentslop-screentime.service
 STATE_DIR=/var/lib/parentslop-screentime
 GROUP=screentime
@@ -43,7 +45,7 @@ remove_pam() {
 if [ "${1:-}" = "--uninstall" ]; then
   remove_pam
   systemctl disable --now parentslop-screentime.service 2>/dev/null || true
-  rm -f "$UNIT" "$BIN"
+  rm -f "$UNIT" "$BIN" "$BIN.prev" "$SIGNERS"
   systemctl daemon-reload
   rm -f "$CONF"
   rm -rf "$STATE_DIR"
@@ -75,6 +77,8 @@ done
 
 # Agent + config
 install -m 0755 "$HERE/parentslop-screentime" "$BIN"
+install -m 0644 "$HERE/release-signers" "$SIGNERS"
+command -v ssh-keygen >/dev/null || echo "warning: ssh-keygen not found (apt install openssh-client); automatic updates won't work"
 if [ -n "$TOKEN" ] || [ ! -f "$CONF" ]; then
   [ -n "$TOKEN" ] || die "--token is required the first time (ParentSlop > Screen Time > Computers > Add)"
   [[ "$TOKEN" =~ ^psd_[0-9a-f-]{36}\.[A-Za-z0-9_-]{20,64}$ ]] || die "that doesn't look like a computer token (psd_...)"
@@ -86,6 +90,8 @@ token = $TOKEN
 group = $GROUP
 # count_idle = no
 # offline = enforce
+# nag_every = 300
+# auto_update = yes
 EOF
   chmod 600 "$CONF"
   umask 022

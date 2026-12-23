@@ -8,8 +8,11 @@ Runs as root (systemd unit parentslop-screentime.service):
   * It reports each kid's running total for today to ParentSlop and gets back how much time they have
     left (allowance + parent bonus - time used on every computer).
   * As the end gets close it shows desktop notifications (thresholds come from the server, e.g. 15/5/1
-    minutes). At zero it starts a grace countdown (e.g. 2 minutes) and then logs the kid out
-    (loginctl terminate-user).
+    minutes). What happens at zero is the kid's mode, set in ParentSlop:
+      nag      a reminder every few minutes (nag_every) while they keep playing; never logged out or blocked
+      logout   a grace countdown (e.g. 2 minutes), then they're logged out (loginctl terminate-user)
+  * Time also comes in turns (e.g. an hour, then a break while it recharges, so siblings swap). The server
+    keeps track of the charge; here a turn that's used up counts as "out of time" until it's recharged.
   * Notifications are made for gaming (checked against GNOME Shell 46's messageTray.js): GNOME never gives a
     banner keyboard focus by itself (only if the pointer moves onto it, a click, or Super+N). They're sent
     as critical, because GNOME holds back normal ones while a fullscreen window is focused, and we close
@@ -20,6 +23,9 @@ Runs as root (systemd unit parentslop-screentime.service):
   * Offline it keeps counting locally and enforces from the last numbers it got (or the plain weekday/
     weekend allowance after midnight), then catches the server up when it's back.
 
+  * It updates itself when the server has a newer version, but only to a file signed with the release key
+    (see release.sh; the public half is installed in SIGNERS_PATH). The website alone can't put code here.
+
 Only accounts in the local group "screentime" are ever counted or logged out, and the server has to map
 the login to a person with screen time turned on. Everyone else is left alone.
 
@@ -27,11 +33,12 @@ Usage:
   parentslop-screentime run                 the daemon
   parentslop-screentime pam-check           for pam_exec (PAM_USER from the environment); exit 1 = deny
   parentslop-screentime status              what the daemon last decided
+  parentslop-screentime preflight           can this version run here? (used before switching to an update)
   parentslop-screentime sessions            what logind reports right now
   parentslop-screentime test-notify LOGIN   send LOGIN a test notification
 
 Config: /etc/parentslop-screentime.conf (key = value): server, token, group, tick, report_every,
-count_idle, offline (enforce | open), banner_seconds.
+count_idle, offline (enforce | open), banner_seconds, nag_every, auto_update.
 """
 
 import datetime
@@ -39,6 +46,8 @@ import grp
 import json
 import os
 import pwd
+import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -47,9 +56,10 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "1"
+VERSION = "2"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
+SIGNERS_PATH = "/etc/parentslop-screentime.signers"
 DEFAULT_CONF = {
     "server": "https://parentslop.com",
     "token": "",
@@ -59,7 +69,10 @@ DEFAULT_CONF = {
     "count_idle": False,    # count time while the session is idle
     "offline": "enforce",   # enforce: keep enforcing from cached numbers; open: stop enforcing after 15 min offline
     "banner_seconds": 8,    # take our notification banners down after this long (0 = leave them up)
+    "auto_update": True,    # install newer signed versions from the server
+    "nag_every": 300,       # nag mode: seconds between reminders while they play on
 }
+TURNS_OFFLINE = 10 * 60     # stop enforcing turns after this long offline (only the server knows when they've recharged)
 OPEN_AFTER_OFFLINE = 15 * 60
 RELOGIN_NOTICE = 30         # seconds of warning for someone who gets back in after being logged out
 COUNTDOWN_EVERY = 30        # refresh the grace countdown notification this often
@@ -79,11 +92,11 @@ def load_conf(path=CONF_PATH):
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = (x.strip() for x in line.split("=", 1))
-                if k in ("tick", "report_every"):
+                if k in ("tick", "report_every", "nag_every"):
                     conf[k] = max(1, int(v))
                 elif k == "banner_seconds":
                     conf[k] = max(0, int(v))
-                elif k == "count_idle":
+                elif k in ("count_idle", "auto_update"):
                     conf[k] = v.lower() in ("1", "yes", "true", "on")
                 else:
                     conf[k] = v
@@ -244,6 +257,73 @@ class Api:
             return json.loads(res.read().decode())
 
 
+class Updater:
+    """Replaces this program with a newer one from the server, if it carries a valid release signature."""
+    MAX_BYTES = 1024 * 1024
+    RETRY = 3600
+
+    def __init__(self, conf, path=None, signers=SIGNERS_PATH, version=VERSION, clock=time.time, fetch=None):
+        self.conf = conf
+        self.path = path or os.path.realpath(__file__)
+        self.signers = signers
+        self.version = int(version)
+        self.clock = clock
+        self.fetch = fetch or self._fetch
+        self.retry_at = 0
+        self.error = ""  # reported to the server, so parents can see an update that's stuck
+
+    def _fetch(self, name):
+        req = urllib.request.Request(f"{self.conf['server']}/screentime-agent/{name}",
+                                     headers={"User-Agent": f"parentslop-screentime/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=30) as res:
+            data = res.read(self.MAX_BYTES + 1)
+        if len(data) > self.MAX_BYTES:
+            raise ValueError(f"{name} is too big")
+        return data
+
+    def run(self, available):
+        """Update if the server offers something newer. True = replaced, restart to use it."""
+        if not self.conf["auto_update"] or not isinstance(available, int) or available <= self.version or self.clock() < self.retry_at:
+            return False
+        self.retry_at = self.clock() + self.RETRY
+        try:
+            self._install(self.fetch("parentslop-screentime"), self.fetch("parentslop-screentime.sig"))
+        except Exception as e:
+            self.error = str(e)[:200] or repr(e)
+            log(f"update to version {available} failed: {self.error}")
+            return False
+        self.error = ""
+        return True
+
+    def _install(self, code, sig):
+        new = self.path + ".new"
+        sig_path = new + ".sig"
+        try:
+            with open(sig_path, "wb") as f:
+                f.write(sig)
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", self.signers, "-I", "parentslop-release",
+                                "-n", "parentslop-screentime", "-s", sig_path], input=code, capture_output=True, timeout=30)
+            if r.returncode != 0:
+                raise ValueError("the signature is not valid")
+            # The signed file says which version it is; an old one, however well signed, is refused.
+            m = re.search(rb'^VERSION = "(\d+)"$', code, re.M)
+            if not m or int(m[1]) <= self.version:
+                raise ValueError("the signed file is not newer than this one")
+            with open(new, "wb") as f:
+                f.write(code)
+            os.chmod(new, 0o755)
+            r = subprocess.run([sys.executable, new, "preflight"], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                raise ValueError(f"it doesn't run here: {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+            shutil.copy2(self.path, self.path + ".prev")
+            os.replace(new, self.path)
+            log(f"updated from version {self.version} to {int(m[1])} (old one kept as {self.path}.prev)")
+        finally:
+            for p in (new, sig_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
+
 # --- State ---------------------------------------------------------------------------------------------
 
 def empty_state(date):
@@ -261,6 +341,8 @@ def empty_state(date):
         "countdown_at": {},  # login -> when the grace countdown was last refreshed
         "blocked": {},     # login -> True when they have no time left (the PAM check reads this)
         "states": {},      # login -> ok | warning | grace | blocked | offline (shown to parents)
+        "nag_at": {},      # login -> wall clock of the next reminder (nag mode)
+        "message": {},     # login -> what the PAM check tells them when it refuses
         "remaining": {},   # login -> seconds left as of updated_at
         "updated_at": 0,
     }
@@ -287,8 +369,10 @@ def save_state(state, path=STATE_PATH):
 # --- The agent -------------------------------------------------------------------------------------------
 
 class Agent:
-    def __init__(self, conf, system, api, clock=time.time, today=None, state_path=STATE_PATH):
+    def __init__(self, conf, system, api, clock=time.time, today=None, state_path=STATE_PATH, updater=None):
         self.conf = conf
+        self.updater = updater
+        self.available = None  # newest agent version the server has
         self.sys = system
         self.api = api
         self.clock = clock
@@ -320,6 +404,33 @@ class Agent:
         return self.clock() - (self.state["synced_at"] or 0)
 
     def remaining(self, login):
+        """Seconds they can play now (what's left today or in this turn, if less), or None if we shouldn't
+        enforce for this login."""
+        day = self.day_remaining(login)
+        turn = self.turn_remaining(login)
+        return day if day is None or turn is None else min(day, turn)
+
+    def turn_is_limit(self, login):
+        """Is it the turn, not the day, that runs out first?"""
+        day, turn = self.day_remaining(login), self.turn_remaining(login)
+        return day is not None and turn is not None and turn < day
+
+    def turn_remaining(self, login):
+        """Seconds left in this turn (0 on a break), or None when turns don't apply."""
+        info = self.state["server"].get(login) or {}
+        turn = info.get("turn")
+        if not turn or self.offline_for() > TURNS_OFFLINE:
+            return None
+        used = self.state["used"].get(login, 0)
+        if info.get("date") == self.state["date"]:
+            used -= info.get("at_used", 0)
+        if turn.get("onBreak"):
+            if self.clock() < turn.get("full_at", 0):
+                return 0
+            return turn["fullSeconds"] - used
+        return max(0, turn["remainingSeconds"] - used)
+
+    def day_remaining(self, login):
         """Seconds left today, or None if we shouldn't enforce for this login."""
         info = self.state["server"].get(login)
         if not info:
@@ -331,7 +442,11 @@ class Agent:
             if info.get("remaining") is None:
                 return None
             return info["remaining"] - (used - info.get("at_used", 0))
-        # Haven't heard from the server today: plain allowance minus what we counted here.
+        # Haven't heard from the server today: the allowance it announced for today (it knows about days
+        # off), else the plain weekday/weekend one, minus what we counted here.
+        upcoming = (info.get("upcoming") or {}).get(self.state["date"])
+        if upcoming is not None:
+            return upcoming - used
         weekend = datetime.date.fromisoformat(self.state["date"]).weekday() >= 5
         minutes = info.get("weekend") if weekend else info.get("weekday")
         return None if minutes is None else minutes * 60 - used
@@ -349,6 +464,7 @@ class Agent:
                             for l, t in st["grace_ends"].items() if t > self.clock()},
             "hostname": socket.gethostname(),
             "agent": VERSION,
+            "updateError": self.updater.error if self.updater else "",
         }
         try:
             res = self.api.report(body)
@@ -359,6 +475,7 @@ class Agent:
             log(f"report failed: {e}")
             return False
         self._apply_report(res)
+        self.available = res.get("agentVersion")
         return True
 
     def _apply_report(self, res):
@@ -381,10 +498,25 @@ class Agent:
                 "warn": m.get("warnMinutes") or [],
                 "grace": m.get("graceMinutes", 2),
                 "name": m.get("name", ""),
+                # A server that doesn't say: never log anyone out by surprise.
+                "mode": m.get("mode") or "nag",
+                "upcoming": m.get("upcoming") or {},
+                "turn": self._parse_turn(m.get("turn")),
             }
         st["server"] = server
         st["synced_at"] = self.clock()
         self.dirty = True
+
+    @staticmethod
+    def _parse_turn(turn):
+        if not turn:
+            return None
+        try:
+            full_at = datetime.datetime.fromisoformat(turn["fullAt"].replace("Z", "+00:00")).timestamp()
+            return {"remainingSeconds": turn["remainingSeconds"], "fullSeconds": turn["fullSeconds"],
+                    "onBreak": bool(turn["onBreak"]), "full_at": full_at, "upNext": str(turn.get("upNext") or "")}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
 
     # --- the loop ---
 
@@ -466,33 +598,48 @@ class Agent:
             self._set("states", login, "offline" if info else None)
             return
         logged_in = bool(sessions)
+        playing = any(s.on_screen(self.conf["count_idle"]) for s in sessions)
+        by_turn = self.turn_is_limit(login)
+        up_next = (info.get("turn") or {}).get("upNext", "")
         offline = self.offline_for() > 2 * self.conf["report_every"] + 30
 
         if rem > 0:
             self._set("blocked", login, None)
-            if st["grace_ends"].get(login) or st["kick_at"].get(login):
+            self._set("message", login, None)
+            if st["grace_ends"].get(login) or st["kick_at"].get(login) or st["nag_at"].get(login):
                 # A parent added time while the clock was running out.
                 self._set("grace_ends", login, None)
                 self._set("kick_at", login, None)
                 self._set("logged_out", login, None)
+                self._set("nag_at", login, None)
                 if logged_in:
-                    self._notify(login, "More screen time!", f"You have {fmt_duration(rem)} left today.")
+                    self._notify(login, "More screen time!", f"You have {fmt_duration(rem)} left"
+                                 + (" in this turn." if by_turn else " today."))
             thresholds = sorted(info.get("warn") or [], reverse=True)
             crossed = [w for w in thresholds if rem <= w * 60]
             warned = [w for w in st["warned"].get(login, []) if w in crossed]  # re-arm if time was added
             new = [w for w in crossed if w not in warned]
             if new and logged_in:
                 urgent = min(new) <= 5
-                self._notify(login, "Screen time is almost up" if urgent else "Screen time check",
-                             f"You have {fmt_duration(rem)} of screen time left today."
-                             + (" Start wrapping up and save your work." if urgent else ""))
+                if by_turn:
+                    then = f" Then it's {up_next}'s turn." if up_next else " Then it's time for a break."
+                    self._notify(login, "Your turn is almost up" if urgent else "Screen time check",
+                                 f"You have {fmt_duration(rem)} left in this turn.{then}")
+                else:
+                    self._notify(login, "Screen time is almost up" if urgent else "Screen time check",
+                                 f"You have {fmt_duration(rem)} of screen time left today."
+                                 + (" Start wrapping up and save your work." if urgent else ""))
                 warned = crossed
             self._set("warned", login, sorted(warned, reverse=True) or None)
             self._set("states", login, "offline" if offline else ("warning" if crossed else "ok"))
             return
 
         # Out of time.
+        if info.get("mode") != "logout":
+            self._nag(login, playing, by_turn, up_next, now)
+            return
         self._set("blocked", login, True)
+        self._set("message", login, "Your turn is used up and still recharging. Take a break first." if by_turn else None)
         grace_ends = st["grace_ends"].get(login)
         if not logged_in:
             self._set("states", login, "blocked")
@@ -528,6 +675,21 @@ class Agent:
         elif now >= kick_at:
             self._logout(login, now)
 
+    def _nag(self, login, playing, by_turn, up_next, now):
+        """Nag mode: keep reminding them while they play on, and nothing else."""
+        for key in ("blocked", "message", "grace_ends", "kick_at", "logged_out", "countdown_at"):
+            self._set(key, login, None)  # left over if a parent just switched them from logout to nag
+        self._set("states", login, "over" if playing else None)
+        if not playing or now < self.state["nag_at"].get(login, 0):
+            return
+        self._set("nag_at", login, now + self.conf["nag_every"])
+        if by_turn:
+            self._notify(login, f"Time to swap! {up_next}'s turn" if up_next else "Time for a break!",
+                         "Your turn is used up. It recharges while you're off the computer: fastest if you go "
+                         "outside, read or make something. Tell ParentSlop what you're doing.")
+        else:
+            self._notify(login, "Screen time is up for today", "Please save your work and log out.")
+
     def _logout(self, login, now):
         self.sys.terminate(login)
         self._set("logged_out", login, now)
@@ -547,6 +709,8 @@ class Agent:
                 self.tick()
             except Exception as e:  # keep going no matter what
                 log(f"tick failed: {e!r}")
+            if self.updater and self.updater.run(self.available):
+                break  # systemd starts the new version (Restart=always)
             for _ in range(int(self.conf["tick"] * 10)):
                 if stop:
                     break
@@ -567,7 +731,7 @@ def pam_check(state_path=STATE_PATH, env=os.environ, today=None):
         if not user or not st or st.get("date") != (today or datetime.date.today().isoformat()):
             return 0
         if st.get("blocked", {}).get(user):
-            print(NO_TIME_MESSAGE)
+            print(st.get("message", {}).get(user) or NO_TIME_MESSAGE)
             return 1
     except Exception:
         return 0
@@ -585,7 +749,11 @@ def main(argv):
             print(s, "-> counts" if s.on_screen(load_conf()["count_idle"]) else "")
         return 0
     if cmd == "status":
-        conf = load_conf()
+        try:
+            conf = load_conf()
+        except PermissionError:
+            print(f"{CONF_PATH} is only readable by root: run this with sudo")
+            return 1
         st = load_state()
         print(f"server: {conf['server']}  token: {'set' if conf['token'] else 'MISSING'}  group: {conf['group']} "
               f"{sorted(System().group_members(conf['group']))}")
@@ -616,7 +784,15 @@ def main(argv):
         if os.geteuid() != 0:
             log("must run as root")
             return 1
-        Agent(conf, System(), Api(conf)).run()
+        Agent(conf, System(), Api(conf), updater=Updater(conf)).run()
+        return 0
+    if cmd == "preflight":
+        # Everything a start needs, without changing anything.
+        conf = load_conf()
+        system = System()
+        Agent(conf, system, Api(conf), updater=Updater(conf)).managed()
+        system.sessions()
+        print(VERSION)
         return 0
     print(__doc__)
     return 0 if cmd in ("help", "-h", "--help") else 2

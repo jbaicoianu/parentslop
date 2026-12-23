@@ -16,6 +16,7 @@ const suites = [
   "tests/members.test.js",
   "tests/shared-menus.test.js",
   "tests/screentime.test.js",
+  "tests/school.test.js",
 ];
 
 let anyFailed = false;

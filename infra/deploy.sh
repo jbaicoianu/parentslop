@@ -6,6 +6,9 @@ REGION=us-west-2
 STACK_NAME=parentslop
 IMAGE_TAG=${1:-latest}
 
+# Family computers only take signed agent updates; don't ship one they would refuse.
+"$(dirname "$0")/../tools/screentime-agent/release.sh" --check
+
 echo "=== ParentSlop Deploy ==="
 echo "Region: $REGION"
 echo "Image tag: $IMAGE_TAG"
