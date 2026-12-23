@@ -18,6 +18,9 @@ Runs as root (systemd unit parentslop-screentime.service):
     as critical, because GNOME holds back normal ones while a fullscreen window is focused, and we close
     each banner ourselves after a few seconds (banner_seconds), because critical banners otherwise stay up
     until dismissed, which leaves room for an accidental mouse-over to take focus from the game.
+  * Each one has a level (LEVELS) with its own sound, colour and time on screen, from a soft chime at 45
+    minutes to an alarm that gets worse with every reminder past zero. The sounds and icons are made here
+    (MEDIA_DIR), because self-updates only replace this one file.
   * It writes the result to a state file that the PAM check (`pam-check`, run by pam_exec) reads to stop
     a kid with no time left from logging back in.
   * Offline it keeps counting locally and enforces from the last numbers it got (or the plain weekday/
@@ -35,15 +38,17 @@ Usage:
   parentslop-screentime status              what the daemon last decided
   parentslop-screentime preflight           can this version run here? (used before switching to an update)
   parentslop-screentime sessions            what logind reports right now
-  parentslop-screentime test-notify LOGIN   send LOGIN a test notification
+  parentslop-screentime test-notify LOGIN [LEVEL|all]   show LOGIN a sample notification, with its sound
+                                            (info soon urgent final over1 over2 over3 bonus)
 
 Config: /etc/parentslop-screentime.conf (key = value): server, token, group, tick, report_every,
-count_idle, offline (enforce | open), banner_seconds, nag_every, auto_update.
+count_idle, offline (enforce | open), banner_seconds, sounds, nag_every, auto_update.
 """
 
 import datetime
 import grp
 import json
+import math
 import os
 import pwd
 import re
@@ -52,13 +57,16 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 
-VERSION = "2"
+VERSION = "3"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
+MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # generated sounds and icons, readable by the kids
 SIGNERS_PATH = "/etc/parentslop-screentime.signers"
 DEFAULT_CONF = {
     "server": "https://parentslop.com",
@@ -68,7 +76,8 @@ DEFAULT_CONF = {
     "report_every": 60,     # seconds between server reports (sooner when someone logs in or out)
     "count_idle": False,    # count time while the session is idle
     "offline": "enforce",   # enforce: keep enforcing from cached numbers; open: stop enforcing after 15 min offline
-    "banner_seconds": 8,    # take our notification banners down after this long (0 = leave them up)
+    "banner_seconds": 8,    # take our notification banners down after this long (more for urgent ones; 0 = leave them up)
+    "sounds": True,         # play a sound with each notification
     "auto_update": True,    # install newer signed versions from the server
     "nag_every": 300,       # nag mode: seconds between reminders while they play on
 }
@@ -96,7 +105,7 @@ def load_conf(path=CONF_PATH):
                     conf[k] = max(1, int(v))
                 elif k == "banner_seconds":
                     conf[k] = max(0, int(v))
-                elif k in ("count_idle", "auto_update"):
+                elif k in ("count_idle", "auto_update", "sounds"):
                     conf[k] = v.lower() in ("1", "yes", "true", "on")
                 else:
                     conf[k] = v
@@ -123,6 +132,130 @@ def fmt_duration(seconds):
 def fmt_clock(seconds):
     s = max(0, int(round(seconds)))
     return f"{s // 60}:{s % 60:02d}"
+
+
+# --- What notifications look and sound like ------------------------------------------------------------
+
+# level -> (emoji for the title, icon colour, time on screen as a multiple of banner_seconds)
+LEVELS = {
+    "info":   ("\u23f3", "#2f80ed", 1.25),       # plenty left
+    "soon":   ("\u23f0", "#e08e00", 1.25),       # 15 minutes or less
+    "urgent": ("\u26a0\ufe0f", "#f2600c", 1.5),  # 5 minutes or less
+    "final":  ("\U0001f6a8", "#e0182d", 1.5),    # the last minute
+    "over1":  ("\U0001f6d1", "#e0182d", 2),      # out of time, then the second reminder, then all later ones
+    "over2":  ("\U0001f6d1", "#c4103f", 2),
+    "over3":  ("\U0001f6a8", "#a3005c", 2),
+    "bonus":  ("\U0001f389", "#1f9d55", 1.25),   # got more time
+}
+
+
+def level_for(seconds):
+    m = fmt_minutes(seconds)
+    return "info" if m > 15 else "soon" if m > 5 else "urgent" if m > 1 else "final"
+
+
+def fmt_minutes(seconds):
+    return max(1, int(seconds + 30) // 60)
+
+
+def _beeps(freqs, step, length, volume, start=0.0):
+    return [(start + i * step, f, length, volume, "beep") for i, f in enumerate(freqs)]
+
+
+# level -> notes: (start, frequency in Hz, length, volume 0-1, voice). "bell" fades out softly, "beep" is an alarm clock.
+SOUNDS = {
+    "info":   [(0, 659, 0.9, 0.30, "bell"), (0.18, 880, 1.1, 0.30, "bell")],
+    "soon":   [(0, 784, 0.8, 0.45, "bell"), (0.16, 988, 0.8, 0.45, "bell"), (0.32, 1175, 1.2, 0.45, "bell")],
+    "urgent": [n for i in range(3) for n in _beeps([988, 988], 0.16, 0.10, 0.45, i * 0.6)],
+    "final":  [n for i in range(3) for n in _beeps([1175] * 4, 0.12, 0.08, 0.65, i * 0.7)],
+    "over1":  _beeps([880, 659] * 4, 0.24, 0.22, 0.70),
+    "over2":  _beeps([988, 740] * 8, 0.18, 0.17, 0.82),
+    "over3":  _beeps([988, 1175, 1397] * 12, 0.11, 0.105, 0.95),
+    "bonus":  [(i * 0.12, f, 0.9, 0.35, "bell") for i, f in enumerate((523, 659, 784, 1047))],
+}
+RATE = 22050
+
+
+def synth(notes):
+    """16-bit mono samples for a list of notes (see SOUNDS)."""
+    out = [0.0] * int(RATE * (max(t + d for t, _, d, _, _ in notes) + 0.05))
+    for start, freq, length, volume, voice in notes:
+        partials = ((1, 0.75), (2, 0.18), (3, 0.07)) if voice == "bell" else ((1, 0.62), (3, 0.26), (5, 0.12))
+        n, first = int(RATE * length), int(RATE * start)
+        for i in range(n):
+            t = i / RATE
+            # Ramp both ends, or the speaker clicks.
+            env = min(1.0, t / 0.005, (n - i) / RATE / 0.01)
+            if voice == "bell":
+                env *= math.exp(-5 * t / length)
+            out[first + i] += volume * env * sum(a * math.sin(2 * math.pi * freq * k * t) for k, a in partials)
+    data = bytearray()
+    for v in out:
+        data += int(max(-1.0, min(1.0, v)) * 32000).to_bytes(2, "little", signed=True)
+    return bytes(data)
+
+
+def icon_svg(kind, level, minutes=0):
+    """timer = a dial with the minutes left; swap, break, stop and bonus are symbols."""
+    colour = LEVELS[level][1]
+    white = 'fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"'
+    if kind == "timer":
+        ring = 2 * math.pi * 50
+        text = str(minutes)
+        art = (f'<circle cx="64" cy="64" r="50" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="10"/>'
+               f'<circle cx="64" cy="64" r="50" fill="none" stroke="#fff" stroke-width="10" transform="rotate(-90 64 64)" '
+               f'stroke-dasharray="{ring * min(1, minutes / 60):.1f} {ring:.1f}"/>'
+               f'<text x="64" y="{82 if len(text) < 3 else 77}" font-family="sans-serif" font-weight="bold" '
+               f'font-size="{54 if len(text) < 3 else 38}" text-anchor="middle" fill="#fff">{text}</text>')
+    else:
+        art = {
+            "swap": f'<path {white} d="M34 50H92M76 34L92 50L76 66M94 80H36M52 64L36 80L52 96"/>',
+            "break": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "16" + chr(34))} d="M49 42V86M79 42V86"/>',
+            "stop": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "15" + chr(34))} d="M64 32V70M64 95V95.1"/>',
+            "bonus": f'<path {white.replace(chr(34) + "9" + chr(34), chr(34) + "15" + chr(34))} d="M64 36V92M36 64H92"/>',
+        }[kind]
+    shape = (f'<path d="M40 4H88L124 40V88L88 124H40L4 88V40Z" fill="{colour}"/>' if kind == "stop"
+             else f'<circle cx="64" cy="64" r="62" fill="{colour}"/>')
+    return f'<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">{shape}{art}</svg>'
+
+
+class Media:
+    """Writes the sounds and icons to files the kids' sessions can read."""
+
+    def __init__(self, path=MEDIA_DIR):
+        self.path = path
+
+    def _write(self, name, write):
+        os.makedirs(self.path, mode=0o755, exist_ok=True)
+        dest = os.path.join(self.path, name)
+        with open(dest + ".tmp", "wb") as f:
+            write(f)
+        os.chmod(dest + ".tmp", 0o644)
+        os.replace(dest + ".tmp", dest)
+        return dest
+
+    def make_sounds(self):
+        """Once at startup, so a new version's sounds replace the old ones and no notification waits for them."""
+        for level, notes in SOUNDS.items():
+            def write(f, notes=notes):
+                with wave.open(f, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(RATE)
+                    w.writeframes(synth(notes))
+            self._write(f"{level}.wav", write)
+
+    def sound(self, level):
+        p = os.path.join(self.path, f"{level}.wav")
+        return p if os.path.exists(p) else None
+
+    def icon(self, kind, level, minutes=0):
+        try:
+            name = f"{kind}-{level}{f'-{minutes}' if kind == 'timer' else ''}.svg"
+            return self._write(name, lambda f: f.write(icon_svg(kind, level, minutes).encode()))
+        except (OSError, KeyError) as e:
+            log(f"no icon: {e!r}")
+            return "alarm-symbolic"
 
 
 # --- The machine: logind, notifications, logging out ---------------------------------------------------
@@ -152,6 +285,9 @@ class Session:
 
 class System:
     PROPS = ["Id", "Name", "User", "Active", "LockedHint", "IdleHint", "Class", "Type", "Remote", "State"]
+
+    def __init__(self, media=None):
+        self.media = media or Media()
 
     def sessions(self):
         out = subprocess.run(["loginctl", "list-sessions", "--no-legend", "--no-pager"],
@@ -199,9 +335,10 @@ class System:
         bus = f"/run/user/{uid}/bus"
         if uid < 1000 or not os.path.exists(bus):
             return None
-        return ["runuser", "-u", login, "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}"]
+        return ["runuser", "-u", login, "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
+                f"XDG_RUNTIME_DIR=/run/user/{uid}"]
 
-    def notify(self, login, title, body, replace_id=None):
+    def notify(self, login, title, body, replace_id=None, level="info", kind="timer", minutes=0):
         """Show a desktop notification in LOGIN's session(s). Returns the notification id (to replace/close it).
 
         Always critical: GNOME doesn't show normal notifications over a fullscreen window (a game), and
@@ -209,8 +346,8 @@ class System:
         prefix = self._as_user(login)
         if not prefix:
             return None
-        cmd = prefix + ["notify-send", "--app-name=Screen Time", "--urgency=critical", "--icon=alarm-symbolic",
-                        "--print-id"]
+        cmd = prefix + ["notify-send", "--app-name=Screen Time", "--urgency=critical",
+                        f"--icon={self.media.icon(kind, level, minutes)}", "--print-id"]
         if replace_id:
             cmd.append(f"--replace-id={replace_id}")
         cmd += [title, body]
@@ -223,6 +360,22 @@ class System:
         except (subprocess.SubprocessError, ValueError, OSError) as e:
             log(f"notify {login} failed: {e}")
             return None
+
+    def play(self, login, level):
+        """Play a level's sound in LOGIN's session, without holding up the caller."""
+        prefix, path = self._as_user(login), self.media.sound(level)
+        player = shutil.which("paplay") or shutil.which("pw-play")
+        if not (prefix and path and player):
+            return
+
+        def run():
+            try:
+                r = subprocess.run(prefix + [player, path], capture_output=True, text=True, timeout=20)
+                if r.returncode != 0:
+                    log(f"sound for {login} failed: {r.stderr.strip()[:200]}")
+            except (subprocess.SubprocessError, OSError) as e:
+                log(f"sound for {login} failed: {e}")
+        threading.Thread(target=run, daemon=True).start()
 
     def close(self, login, nid):
         """Take one of our notifications down (org.freedesktop.Notifications.CloseNotification)."""
@@ -342,6 +495,7 @@ def empty_state(date):
         "blocked": {},     # login -> True when they have no time left (the PAM check reads this)
         "states": {},      # login -> ok | warning | grace | blocked | offline (shown to parents)
         "nag_at": {},      # login -> wall clock of the next reminder (nag mode)
+        "nags": {},        # login -> reminders shown since they ran out (they get more urgent)
         "message": {},     # login -> what the PAM check tells them when it refuses
         "remaining": {},   # login -> seconds left as of updated_at
         "updated_at": 0,
@@ -579,13 +733,16 @@ class Agent:
             self.state[key][login] = value
             self.dirty = True
 
-    def _notify(self, login, title, body, replace=True):
+    def _notify(self, login, title, body, level, kind="timer", minutes=0, replace=True):
         rid = self.state["notify_id"].get(login) if replace else None
-        nid = self.sys.notify(login, title, body, rid)
+        emoji, _, longer = LEVELS[level]
+        nid = self.sys.notify(login, f"{emoji} {title}", body, rid, level=level, kind=kind, minutes=minutes)
+        if self.conf["sounds"]:
+            self.sys.play(login, level)
         if nid:
             self._set("notify_id", login, nid)
             if self.conf["banner_seconds"]:
-                self._set("close_at", login, [nid, self.clock() + self.conf["banner_seconds"]])
+                self._set("close_at", login, [nid, self.clock() + self.conf["banner_seconds"] * longer])
 
     def enforce(self, login, sessions, now):
         st = self.state
@@ -604,6 +761,7 @@ class Agent:
         offline = self.offline_for() > 2 * self.conf["report_every"] + 30
 
         if rem > 0:
+            self._set("nags", login, None)
             self._set("blocked", login, None)
             self._set("message", login, None)
             if st["grace_ends"].get(login) or st["kick_at"].get(login) or st["nag_at"].get(login):
@@ -614,21 +772,21 @@ class Agent:
                 self._set("nag_at", login, None)
                 if logged_in:
                     self._notify(login, "More screen time!", f"You have {fmt_duration(rem)} left"
-                                 + (" in this turn." if by_turn else " today."))
+                                 + (" in this turn." if by_turn else " today."), "bonus", "bonus")
             thresholds = sorted(info.get("warn") or [], reverse=True)
             crossed = [w for w in thresholds if rem <= w * 60]
             warned = [w for w in st["warned"].get(login, []) if w in crossed]  # re-arm if time was added
             new = [w for w in crossed if w not in warned]
             if new and logged_in:
-                urgent = min(new) <= 5
+                level, minutes = level_for(rem), fmt_minutes(rem)
+                title = "Last minute!" if level == "final" else f"{minutes} minutes left" + ("!" if level == "urgent" else "")
                 if by_turn:
-                    then = f" Then it's {up_next}'s turn." if up_next else " Then it's time for a break."
-                    self._notify(login, "Your turn is almost up" if urgent else "Screen time check",
-                                 f"You have {fmt_duration(rem)} left in this turn.{then}")
+                    body = f"Then it's {up_next}'s turn." if up_next else "Then it's time for a break."
                 else:
-                    self._notify(login, "Screen time is almost up" if urgent else "Screen time check",
-                                 f"You have {fmt_duration(rem)} of screen time left today."
-                                 + (" Start wrapping up and save your work." if urgent else ""))
+                    body = "That's all your screen time for today."
+                body += {"info": "", "soon": " Look for a good place to stop.",
+                         "urgent": " Start wrapping up and save.", "final": " Save now!"}[level]
+                self._notify(login, title, body, level, minutes=minutes)
                 warned = crossed
             self._set("warned", login, sorted(warned, reverse=True) or None)
             self._set("states", login, "offline" if offline else ("warning" if crossed else "ok"))
@@ -654,13 +812,13 @@ class Agent:
             self._set("countdown_at", login, now)
             if grace:
                 self._notify(login, "Screen time is up!",
-                             f"Save your work now. You'll be logged out in {fmt_duration(grace)}.")
+                             f"Save your work now. You'll be logged out in {fmt_duration(grace)}.", "over1", "stop")
         if now < grace_ends:
             self._set("states", login, "grace")
             if now - st["countdown_at"].get(login, 0) >= COUNTDOWN_EVERY:
                 self._set("countdown_at", login, now)
                 self._notify(login, "Screen time is up!",
-                             f"Save your work now. Logging out in {fmt_clock(grace_ends - now)}.")
+                             f"Save your work now. Logging out in {fmt_clock(grace_ends - now)}.", "over2", "stop")
             return
         if not st["logged_out"].get(login):
             # Grace is over.
@@ -671,7 +829,8 @@ class Agent:
         if kick_at is None:
             self._set("kick_at", login, now + RELOGIN_NOTICE)
             self._set("states", login, "grace")
-            self._notify(login, "No screen time left", f"{NO_TIME_MESSAGE} Logging out in {RELOGIN_NOTICE} seconds.", replace=False)
+            self._notify(login, "No screen time left", f"{NO_TIME_MESSAGE} Logging out in {RELOGIN_NOTICE} seconds.",
+                         "over2", "stop", replace=False)
         elif now >= kick_at:
             self._logout(login, now)
 
@@ -683,12 +842,17 @@ class Agent:
         if not playing or now < self.state["nag_at"].get(login, 0):
             return
         self._set("nag_at", login, now + self.conf["nag_every"])
+        n = self.state["nags"].get(login, 0) + 1
+        self._set("nags", login, n)
+        level = f"over{min(n, 3)}"
+        late = "You're playing past your time. " if n > 1 else ""
         if by_turn:
             self._notify(login, f"Time to swap! {up_next}'s turn" if up_next else "Time for a break!",
-                         "Your turn is used up. It recharges while you're off the computer: fastest if you go "
-                         "outside, read or make something. Tell ParentSlop what you're doing.")
+                         f"{late}Your turn recharges while you're off the computer: fastest if you go outside, "
+                         "read or make something. Tell ParentSlop what you're doing.",
+                         level, "swap" if up_next else "break")
         else:
-            self._notify(login, "Screen time is up for today", "Please save your work and log out.")
+            self._notify(login, "Screen time is up for today", f"{late}Please save your work and log out.", level, "stop")
 
     def _logout(self, login, now):
         self.sys.terminate(login)
@@ -770,12 +934,29 @@ def main(argv):
                   f"{'  BLOCKED' if st.get('blocked', {}).get(login) else ''}")
         return 0
     if cmd == "test-notify" and len(argv) > 2:
-        nid = System().notify(argv[2], "Screen time test", "Notifications from ParentSlop are working. This disappears by itself.")
-        if nid:
-            time.sleep(load_conf()["banner_seconds"] or 0)
-            System().close(argv[2], nid)
-        print("sent" if nid else "failed (is that user logged in to a desktop?)")
-        return 0 if nid else 1
+        samples = {"info": ("45 minutes left", "timer", 45), "soon": ("15 minutes left", "timer", 15),
+                   "urgent": ("5 minutes left!", "timer", 5), "final": ("Last minute!", "timer", 1),
+                   "over1": ("Time to swap!", "swap", 0), "over2": ("Time for a break!", "break", 0),
+                   "over3": ("Screen time is up for today", "stop", 0), "bonus": ("More screen time!", "bonus", 0)}
+        want = argv[3] if len(argv) > 3 else "info"
+        if want != "all" and want not in samples:
+            print(f"levels: {' '.join(samples)} all")
+            return 2
+        system, conf = System(), load_conf()
+        system.media.make_sounds()
+        for level in samples if want == "all" else [want]:
+            title, kind, minutes = samples[level]
+            nid = system.notify(argv[2], f"{LEVELS[level][0]} {title}", "This is only a test. It disappears by itself.",
+                                level=level, kind=kind, minutes=minutes)
+            if not nid:
+                print("failed (is that user logged in to a desktop?)")
+                return 1
+            if conf["sounds"]:
+                system.play(argv[2], level)
+            print(f"sent {level}", flush=True)
+            time.sleep(6)
+            system.close(argv[2], nid)
+        return 0
     if cmd == "run":
         conf = load_conf()
         if not conf["token"]:
@@ -784,7 +965,12 @@ def main(argv):
         if os.geteuid() != 0:
             log("must run as root")
             return 1
-        Agent(conf, System(), Api(conf), updater=Updater(conf)).run()
+        system = System()
+        try:
+            system.media.make_sounds()
+        except OSError as e:
+            log(f"no sounds: {e}")
+        Agent(conf, system, Api(conf), updater=Updater(conf)).run()
         return 0
     if cmd == "preflight":
         # Everything a start needs, without changing anything.
@@ -792,6 +978,7 @@ def main(argv):
         system = System()
         Agent(conf, system, Api(conf), updater=Updater(conf)).managed()
         system.sessions()
+        synth(SOUNDS["info"])
         print(VERSION)
         return 0
     print(__doc__)

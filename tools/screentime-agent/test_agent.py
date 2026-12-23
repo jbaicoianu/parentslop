@@ -5,6 +5,7 @@ Drives Agent with a fake clock, a fake logind/desktop (FakeSystem) and a fake Pa
 that keeps per-computer running totals the way the real one does.
 """
 
+import array
 import importlib.machinery
 import importlib.util
 import os
@@ -13,6 +14,8 @@ import tempfile
 import types
 import unittest
 import urllib.error
+import wave
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 loader = importlib.machinery.SourceFileLoader("pst", os.path.join(HERE, "parentslop-screentime"))
@@ -40,7 +43,9 @@ class FakeSystem:
     def __init__(self, group=("en", "sam")):
         self.group = set(group)
         self.current = []
-        self.notes = []       # (login, title, body, replace_id)
+        self.notes = []       # (login, title without its emoji, body, replace_id)
+        self.looks = []       # (level, kind, minutes) of each note
+        self.sounds = []      # levels played
         self.closed = []      # (login, id, when)
         self.on_screen = {}   # id -> login: banners currently showing
         self.terminated = []
@@ -53,14 +58,20 @@ class FakeSystem:
     def group_members(self, name):
         return set(self.group)
 
-    def notify(self, login, title, body, replace_id=None):
+    def notify(self, login, title, body, replace_id=None, level="info", kind="timer", minutes=0):
+        emoji, title = title.split(" ", 1)
+        assert emoji == pst.LEVELS[level][0]
         self.notes.append((login, title, body, replace_id))
+        self.looks.append((level, kind, minutes))
         # Like GNOME: replacing a notification that's gone makes a new one.
         if replace_id and replace_id in self.on_screen:
             return replace_id
         self._id += 1
         self.on_screen[self._id] = login
         return self._id
+
+    def play(self, login, level):
+        self.sounds.append(level)
 
     def close(self, login, nid):
         self.closed.append((login, nid, self.clock() if self.clock else None))
@@ -172,11 +183,12 @@ class AgentTest(unittest.TestCase):
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.run_for(6 * 60)  # 14 minutes left: crossed 15
-        self.assertEqual(self.titles(), ["Screen time check"])
+        self.assertEqual(self.titles(), ["15 minutes left"])
         self.run_for(10 * 60)  # 4 left: crossed 5
-        self.assertEqual(self.titles()[-1], "Screen time is almost up")
+        self.assertEqual(self.titles()[-1], "5 minutes left!")
         self.run_for(3 * 60 + 30)  # under a minute
-        self.assertEqual(len([t for t in self.titles() if t == "Screen time is almost up"]), 2, "one warning per threshold")
+        self.assertEqual(self.titles(), ["15 minutes left", "5 minutes left!", "Last minute!"], "one warning per threshold")
+        self.assertEqual(self.sys.sounds, ["soon", "urgent", "final"])
         self.assertEqual(self.agent.state["states"]["en"], "warning")
         self.assertEqual(self.pam("en"), 0)
 
@@ -188,9 +200,9 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.pam("en"), 1, "can't start a second session during grace")
         self.run_for(60)
         self.assertRegex(self.sys.notes[-1][2], r"Logging out in [01]:\d\d")
-        self.run_for(10)
+        self.run_for(20)
         self.assertEqual(self.sys.on_screen, {}, "countdown banners are taken down again")
-        self.run_for(65)
+        self.run_for(55)
         self.assertEqual(self.sys.terminated, ["en"])
         self.assertEqual(self.agent.state["states"]["en"], "blocked")
         self.assertEqual(self.pam("en"), 1)
@@ -226,15 +238,14 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.terminated, [])
         # Warnings re-arm: running low again warns again.
         self.run_for(16 * 60)
-        self.assertEqual(self.titles()[-1], "Screen time check")
+        self.assertEqual(self.titles()[-1], "15 minutes left")
 
     def test_logs_in_with_little_time_left_gets_one_urgent_warning(self):
         self.api.people["en"]["weekday"] = 3
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.agent.tick()
-        self.assertEqual(self.titles(), ["Screen time is almost up"])
-        self.assertIn("3 minutes", self.sys.notes[0][2])
+        self.assertEqual(self.titles(), ["3 minutes left!"])
 
     def test_other_computers_time_counts(self):
         self.api.other[("en", self.clock.date)] = 59 * 60
@@ -251,18 +262,18 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.notes, [])
 
     def test_banners_close_by_themselves(self):
-        """No banner is left on screen over a game: each one is closed after banner_seconds."""
+        """No banner is left on screen over a game: each one is closed after banner_seconds (longer if urgent)."""
         self.api.people["en"]["weekday"] = 16
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.run_for(70)  # 15 min left: first warning
         self.assertEqual(len(self.sys.notes), 1)
         shown_at = self.clock.t
-        self.run_for(10)
+        self.run_for(15)
         self.assertEqual(len(self.sys.closed), 1)
         login, nid, when = self.sys.closed[0]
         self.assertEqual(login, "en")
-        self.assertLessEqual(when - shown_at, 8 + 5, "closed within a tick of banner_seconds")
+        self.assertLessEqual(when - shown_at, 10 + 5, "closed within a tick of banner_seconds")
         self.assertEqual(self.sys.on_screen, {})
         # Run through warnings, grace and logout: nothing stays up.
         self.run_for(18 * 60)
@@ -305,6 +316,28 @@ class AgentTest(unittest.TestCase):
         self.run_for(20 * 60)
         self.assertEqual(self.titles().count("Screen time is up for today"), n, "no nagging an empty chair")
 
+    def test_alerts_get_more_urgent_past_zero_and_start_over_with_new_time(self):
+        self.api.people["en"].update(weekday=46, warn=[45, 30, 15, 5, 1], mode="nag")
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(46 * 60 + 16 * 60)
+        self.assertEqual(self.sys.sounds, ["info", "info", "soon", "urgent", "final", "over1", "over2", "over3", "over3"])
+        self.assertEqual([m for _, kind, m in self.sys.looks if kind == "timer"], [45, 30, 15, 5, 1])
+        self.api.bonus[("en", self.clock.date)] = 18 * 60
+        self.run_for(65)
+        self.assertIn("bonus", self.sys.sounds)
+        self.run_for(5 * 60)
+        self.assertEqual(self.sys.sounds[-1], "over1", "the next time they run out starts gently again")
+
+    def test_sounds_can_be_turned_off(self):
+        self.agent.conf["sounds"] = False
+        self.api.people["en"].update(weekday=10, mode="nag")
+        self.agent.tick()
+        self.sys.current = [sess("en")]
+        self.run_for(12 * 60)
+        self.assertEqual(self.sys.sounds, [])
+        self.assertTrue(self.sys.notes)
+
     def test_unknown_mode_is_nag(self):
         self.api.people["en"].update(weekday=1, mode=None)
         self.agent.tick()
@@ -339,7 +372,7 @@ class AgentTest(unittest.TestCase):
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.run_for(6 * 60)
-        self.assertEqual(self.titles()[-1], "Your turn is almost up")
+        self.assertEqual(self.titles()[-1], "5 minutes left!")
         self.assertIn("Then it's Sam's turn", self.sys.notes[-1][2])
         self.run_for(5 * 60)
         self.assertEqual(self.titles()[-1], "Time to swap! Sam's turn")
@@ -557,6 +590,35 @@ class UpdateTest(unittest.TestCase):
     def test_the_shipped_agent_is_signed(self):
         r = subprocess.run([os.path.join(HERE, "release.sh"), "--check"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class MediaTest(unittest.TestCase):
+    def test_sounds_are_valid_and_get_louder(self):
+        with tempfile.TemporaryDirectory() as d:
+            media = pst.Media(os.path.join(d, "media"))
+            media.make_sounds()
+            loudness = {}
+            for level in pst.LEVELS:
+                self.assertEqual(os.stat(media.sound(level)).st_mode & 0o777, 0o644, "the kids can read it")
+                with wave.open(media.sound(level)) as w:
+                    self.assertLess(w.getnframes() / w.getframerate(), 5)
+                    v = array.array("h", w.readframes(w.getnframes()))
+                self.assertLess(max(map(abs, v)), 32000, f"{level} clips")
+                loudness[level] = (sum(x * x for x in v) / len(v)) ** 0.5
+            order = [loudness[x] for x in ("info", "soon", "urgent", "final", "over1", "over2", "over3")]
+            self.assertEqual(order, sorted(order))
+
+    def test_icons_are_valid_svg(self):
+        with tempfile.TemporaryDirectory() as d:
+            media = pst.Media(d)
+            for level in pst.LEVELS:
+                for kind, minutes in (("timer", 45), ("timer", 120), ("swap", 0), ("break", 0), ("stop", 0), ("bonus", 0)):
+                    ET.parse(media.icon(kind, level, minutes))
+
+    def test_a_missing_media_folder_falls_back(self):
+        media = pst.Media("/proc/nope")
+        self.assertEqual(media.icon("timer", "info", 5), "alarm-symbolic")
+        self.assertIsNone(media.sound("info"))
 
 
 class ParseTest(unittest.TestCase):
