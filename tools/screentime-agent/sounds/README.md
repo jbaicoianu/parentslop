@@ -1,6 +1,6 @@
 # Bird calls for the screen time alerts
 
-From a sweet song at login to a mob of scolding jays well past the end. Real recordings from iNaturalist,
+From a sweet song at login to a screaming scrub jay well past the end. Real recordings from iNaturalist,
 all dedicated to the public domain (CC0) by the people who made them. Cut, filtered and levelled for this use.
 
 | File | Alert | Bird | Recording |
@@ -12,7 +12,7 @@ all dedicated to the public domain (CC0) by the people who made them. Cut, filte
 | `final.ogg` | the last minute | Red-winged blackbird, warning call | https://www.inaturalist.org/observations/219981046 |
 | `over1.ogg` | time's up | Blue jay | https://www.inaturalist.org/observations/274274442 |
 | `over2.ogg` | second reminder | Steller's jay | https://www.inaturalist.org/observations/105556638 |
-| `over3.ogg` | later reminders | California scrub jays | https://www.inaturalist.org/observations/102043142 |
+| `over3.ogg` | later reminders | California scrub jay, screams | https://www.inaturalist.org/observations/102358922 |
 
 The agent carries its own copy, because updates only replace that one file. After changing a clip here
 (Ogg Vorbis, mono, under 6 seconds, soft start), run `python3 sounds/embed.py`, then `release.sh`.
