@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+from unittest import mock
 import urllib.error
 import xml.etree.ElementTree as ET
 
@@ -793,6 +794,33 @@ class DuckTest(unittest.TestCase):
 
 
 class ExtensionTest(unittest.TestCase):
+    def enable(self, **settings):
+        """Run enable_cards against pretend GNOME settings; returns them and what was changed."""
+        current = {"enabled-extensions": "@as []", "disabled-extensions": "@as []", "disable-user-extensions": "false", **settings}
+        changed = []
+
+        def run(cmd, **kw):
+            _, _, op, _, key, *value = cmd
+            if op == "set":
+                current[key] = value[0]
+                changed.append(key)
+            return types.SimpleNamespace(returncode=0, stdout=current[key] + "\n", stderr="")
+        system = pst.System()
+        system._as_user = lambda login: ["as-kid"]
+        with mock.patch.object(pst.subprocess, "run", run):
+            self.assertTrue(system.enable_cards("en"))
+        return current, changed
+
+    def test_cards_are_turned_on_whatever_the_account_had(self):
+        me = pst.EXTENSION_ID
+        now, changed = self.enable()
+        self.assertEqual((now["enabled-extensions"], changed), (f"['{me}']", ["enabled-extensions"]))
+        self.assertEqual(self.enable(**{"enabled-extensions": f"['a@b', '{me}']"})[1], [], "nothing to do")
+        now, changed = self.enable(**{"enabled-extensions": f"['{me}']", "disable-user-extensions": "true"})
+        self.assertEqual((now["disable-user-extensions"], changed), ("false", ["disable-user-extensions"]))
+        now, _ = self.enable(**{"disabled-extensions": f"['a@b', '{me}']"})
+        self.assertEqual(now["disabled-extensions"], "['a@b']", "other blocked ones stay blocked")
+
     def test_installs_readable_files(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(pst.install_extension(os.path.join(d, "none", "extensions")))

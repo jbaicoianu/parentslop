@@ -22,7 +22,8 @@ Runs as root (systemd unit parentslop-screentime.service):
     there's plenty left to scolding jays past zero (BIRDS; no beeps or alarms, which upset everyone). Sounds and
     icons are part of this file and written to MEDIA_DIR, because self-updates only replace this one file.
   * They're drawn as big coloured cards by a small GNOME Shell extension (EXTENSION_JS) that this program
-    installs and turns on for the kids; GNOME loads it at their next login. If it isn't there or doesn't
+    installs and turns on for the kids. A desktop that was already running when it was installed only finds it at
+    the next login. If it isn't there or doesn't
     answer, they get a normal desktop notification. Other programs' sound is turned down while ours plays.
   * Wording: plain, calm and literally true (screen time, turn, break; no metaphors like a battery, which a
     literal-minded kid will take apart). Never name whose turn is next: the computer
@@ -70,7 +71,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "7"
+VERSION = "8"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # sounds and icons, readable by the kids
@@ -698,7 +699,10 @@ class System:
             return None
 
     def enable_cards(self, login):
-        """Turn our GNOME extension on for LOGIN; it loads when they next log in. True = done, False = try again."""
+        """Turn our GNOME extension on for LOGIN. True = done, False = try again.
+
+        It starts at once, unless their desktop has been running since before it was installed (then at the next
+        login). GNOME also has a switch for all extensions and a list of blocked ones, which win silently."""
         prefix = self._as_user(login)
         if not prefix:
             return False
@@ -708,10 +712,19 @@ class System:
                 if r.returncode != 0:
                     raise OSError(r.stderr.strip()[:200])
                 return r.stdout.strip()
-            on = list(ast.literal_eval(gsettings("get", "org.gnome.shell", "enabled-extensions").removeprefix("@as ")))
+
+            def names(key):
+                return list(ast.literal_eval(gsettings("get", "org.gnome.shell", key).removeprefix("@as ")))
+            on, blocked = names("enabled-extensions"), names("disabled-extensions")
             if EXTENSION_ID not in on:
                 gsettings("set", "org.gnome.shell", "enabled-extensions", str(on + [EXTENSION_ID]))
-                log(f"turned on cards for {login} (from their next login)")
+                log(f"turned on cards for {login}")
+            if EXTENSION_ID in blocked:
+                gsettings("set", "org.gnome.shell", "disabled-extensions", str([x for x in blocked if x != EXTENSION_ID]))
+                log(f"cards were blocked in {login}'s GNOME settings: unblocked")
+            if gsettings("get", "org.gnome.shell", "disable-user-extensions") == "true":
+                gsettings("set", "org.gnome.shell", "disable-user-extensions", "false")
+                log(f"GNOME extensions were switched off for {login}: switched on, cards need them")
         except (subprocess.SubprocessError, OSError, ValueError, SyntaxError) as e:
             log(f"can't turn on cards for {login}: {e}")
         return True
