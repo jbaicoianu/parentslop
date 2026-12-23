@@ -12,6 +12,10 @@ ParentSlop is a family task & reward tracker. It runs as a Node/Express server w
 node server.js        # starts on port 3000
 ```
 
+## Deploying
+
+`bash infra/deploy.sh --app` ships new code (image + service restart, waits until it's up). Use it unless `infra/stack.yml` changed; that needs the full `bash infra/deploy.sh`, run by someone with admin AWS access.
+
 ## Architecture
 
 - `server.js` — Express server, SQLite via better-sqlite3, serves static files + REST API

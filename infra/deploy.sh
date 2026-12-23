@@ -1,10 +1,19 @@
 #!/bin/bash
+#   infra/deploy.sh [tag]     everything: image, CloudFormation stack, restart (needs broad AWS permissions)
+#   infra/deploy.sh --app     only new code: build and push the image, restart the service, wait until it's up.
+#                             Enough unless infra/stack.yml changed. Needs only ECR push and ecs:UpdateService.
 set -euo pipefail
+
+APP_ONLY=
+if [ "${1:-}" = "--app" ]; then APP_ONLY=1; shift; fi
 
 # --- Configuration ---
 REGION=us-west-2
 STACK_NAME=parentslop
 IMAGE_TAG=${1:-latest}
+if [ -n "$APP_ONLY" ] && [ "$IMAGE_TAG" != latest ]; then
+  echo "error: --app restarts the service on the tag it already runs (latest)" >&2; exit 1
+fi
 
 # Family computers only take signed agent updates; don't ship one they would refuse.
 "$(dirname "$0")/../tools/screentime-agent/release.sh" --check
@@ -16,6 +25,7 @@ echo "Image tag: $IMAGE_TAG"
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 ECR_URI="$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/parentslop"
 
+if [ -z "$APP_ONLY" ]; then
 # --- Resolve VPC + Subnets (default VPC) ---
 echo ""
 echo "--- Looking up default VPC ---"
@@ -77,16 +87,39 @@ echo "--- Ensuring ECR repository ---"
 aws ecr describe-repositories --repository-names parentslop --region "$REGION" >/dev/null 2>&1 || \
   aws ecr create-repository --repository-name parentslop --region "$REGION" \
     --image-scanning-configuration scanOnPush=true >/dev/null
+fi # not app-only
 echo "ECR: $ECR_URI"
 
 echo ""
 echo "--- Building and pushing Docker image ---"
-aws ecr get-login-password --region "$REGION" | \
-  docker login --username AWS --password-stdin "$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com"
-
 docker build -t "parentslop:$IMAGE_TAG" "$(dirname "$0")/.."
 docker tag "parentslop:$IMAGE_TAG" "$ECR_URI:$IMAGE_TAG"
-docker push "$ECR_URI:$IMAGE_TAG"
+
+# Log in for this push only: the token goes in a private temporary config, not ~/.docker/config.json.
+DOCKER_TMP=$(mktemp -d)
+trap 'rm -rf "$DOCKER_TMP"' EXIT
+ECR_PASSWORD=$(aws ecr get-login-password --region "$REGION")
+(umask 077; printf '{"auths":{"%s":{"auth":"%s"}}}' "${ECR_URI%/*}" "$(printf 'AWS:%s' "$ECR_PASSWORD" | base64 -w0)" > "$DOCKER_TMP/config.json")
+docker --config "$DOCKER_TMP" push "$ECR_URI:$IMAGE_TAG"
+
+if [ -n "$APP_ONLY" ]; then
+  echo ""
+  echo "--- Restarting the service on the new image ---"
+  # The origin DNS record is updated by the parentslop-origin-updater Lambda when the new task starts.
+  DEPLOYMENT=$(aws ecs update-service --region "$REGION" --cluster parentslop --service parentslop \
+    --force-new-deployment --query 'service.deployments[?status==`PRIMARY`].id | [0]' --output text)
+  echo "Deployment $DEPLOYMENT; waiting for it to be up (a few minutes)..."
+  aws ecs wait services-stable --region "$REGION" --cluster parentslop --services parentslop
+  # Stable could also mean ECS gave up and rolled back.
+  STATE=$(aws ecs describe-services --region "$REGION" --cluster parentslop --services parentslop \
+    --query "services[0].deployments[?id=='$DEPLOYMENT' && status=='PRIMARY'].rolloutState | [0]" --output text)
+  if [ "$STATE" != COMPLETED ]; then
+    echo "error: the new version isn't running (state: $STATE). See the service's events in ECS." >&2
+    exit 1
+  fi
+  echo "=== App deploy complete ==="
+  exit 0
+fi
 
 # --- Pre-seed origin DNS record ---
 echo ""
