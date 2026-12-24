@@ -76,7 +76,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = "12"
+VERSION = "13"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # sounds and icons, readable by the kids
@@ -202,7 +202,7 @@ CARDS = {
 
 EXTENSION_ID = "screentime@parentslop.com"
 EXTENSION_META = {
-    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 4,
+    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 5,
     "description": "Shows screen time cards for the parentslop-screentime service.",
     "shell-version": ["45", "46", "47", "48", "49", "50"],
 }
@@ -255,6 +255,7 @@ const frames = (p, list) => {
 };
 const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
 const INK = '#14101c';
+const TUCKED = 0.45;                         // how big a countdown card is once it's out of the way
 
 class Scene {
     constructor(layer, c, m, unit, scale, onLogout) {
@@ -583,6 +584,8 @@ class Scene {
 
         // Slash slides in from the left edge, so its box starts off the screen.
         const hang = cutin ? 0 : 8 * em;
+        // A countdown stays up longer than other cards, so after their usual time it shrinks into the corner.
+        this.tuck = c.countdown && !cutin ? num(c.seconds, 1, 120, 10) : 0;
         const place = this._group(layer, width + hang, height, cutin ? m.width - width - 3 * this.unit : -hang, (cutin ? 5 : 7) * this.unit);
         place.set_pivot_point(0.5, 0.5);
         const slabs = cutin
@@ -662,6 +665,12 @@ class Scene {
                     a.visible = p > 0;
                     a.translation_y = mix(1.2 * em, 0, outBack(p));
                 }
+            }
+            if (this.tuck) {
+                const p = part(u, this.tuck, 0.5), q = p * p * (3 - 2 * p), off = q * (1 - TUCKED);
+                grow = 1 - off;
+                dx += (hang - (width + hang) / 2) * off; // it's drawn around its middle
+                dy += q * (1.5 * this.unit + 3 * em * TUCKED - place.y) - height / 2 * off;
             }
             if (leaving >= 0) {
                 const p = inBack(clamp(leaving / 0.35));
@@ -796,6 +805,11 @@ export default class ScreenTimeExtension extends Extension {
             scene.calls = [];
             scene.still = true;
             scene.update(scene.settled + LEAD);
+            if (scene.tuck)
+                this._timers.push(GLib.timeout_add(GLib.PRIORITY_DEFAULT, scene.tuck * 1000, () => {
+                    scene.update(scene.tuck + 1 + LEAD);
+                    return GLib.SOURCE_CONTINUE;
+                }));
             return {setNumber, button: scene.button};
         }
         // Timed with the real clock: the timeline is only there to be called before each frame, and if frames
@@ -1080,14 +1094,14 @@ CHARACTERS = {
 # close-up of the face tears across the whole screen first; it covers the game for a second, so it's only for
 # when time is up). size: 1 = text of about 3.7% of the screen width.
 SCENES = {
-    "bonus":  {"style": "slash", "size": 0.86, "color": "#0f9a4c", "accent": "#ffe14d"},
-    "info":   {"style": "slash", "size": 0.80, "color": "#1f6fe0", "accent": "#7fe7ff"},
-    "soon":   {"style": "slash", "size": 0.86, "color": "#ffb300", "accent": "#ffffff", "line": "#ffe9ae"},
-    "urgent": {"style": "slash", "size": 0.94, "color": "#ec5a08", "accent": "#ffd23c"},
-    "final":  {"style": "slash", "size": 1.00, "color": "#e0182d", "accent": "#ffd23c"},
-    "over1":  {"style": "cutin", "size": 1.06, "color": "#d3122a", "accent": "#8fd0ff"},
-    "over2":  {"style": "cutin", "size": 1.12, "color": "#b30d45", "accent": "#59b0ff"},
-    "over3":  {"style": "cutin", "size": 1.18, "color": "#8a0052", "accent": "#ffb300"},
+    "bonus":  {"style": "slash", "size": 0.65, "color": "#0f9a4c", "accent": "#ffe14d"},
+    "info":   {"style": "slash", "size": 0.60, "color": "#1f6fe0", "accent": "#7fe7ff"},
+    "soon":   {"style": "slash", "size": 0.65, "color": "#ffb300", "accent": "#ffffff", "line": "#ffe9ae"},
+    "urgent": {"style": "slash", "size": 0.70, "color": "#ec5a08", "accent": "#ffd23c"},
+    "final":  {"style": "slash", "size": 0.75, "color": "#e0182d", "accent": "#ffd23c"},
+    "over1":  {"style": "cutin", "size": 0.80, "color": "#d3122a", "accent": "#8fd0ff"},
+    "over2":  {"style": "cutin", "size": 0.84, "color": "#b30d45", "accent": "#59b0ff"},
+    "over3":  {"style": "cutin", "size": 0.89, "color": "#8a0052", "accent": "#ffb300"},
 }
 
 # level -> when its bird is calling in the recording (seconds), so the beak moves with the sound.
