@@ -92,6 +92,8 @@ group = $GROUP
 # count_idle = no
 # offline = enforce
 # nag_every = 300
+# Minutes locked, switched away or idle before they're logged out (0 = never)
+# away_logout = 30
 # auto_update = yes
 EOF
   chmod 600 "$CONF"

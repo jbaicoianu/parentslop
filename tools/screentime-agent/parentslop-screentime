@@ -9,7 +9,7 @@ Runs as root (systemd unit parentslop-screentime.service):
     left (allowance + parent bonus - time used on every computer).
   * As the end gets close it shows desktop notifications (thresholds come from the server, e.g. 15/5/1
     minutes). What happens at zero is the kid's mode, set in ParentSlop:
-      nag      a reminder every few minutes (nag_every, then every 2 minutes) while they keep playing; never logged out or blocked
+      nag      a reminder every few minutes (nag_every, then every 2 minutes) while they keep playing; never logged out or blocked for it
       logout   a grace countdown (e.g. 2 minutes), then they're logged out (loginctl terminate-user)
   * Time also comes in turns (e.g. an hour, then a break, so siblings swap). The server
     keeps track of them; here a turn that's used up counts as "out of time" until the break is over.
@@ -30,6 +30,8 @@ Runs as root (systemd unit parentslop-screentime.service):
   * Wording: plain, calm and literally true (screen time, turn, break; no metaphors like a battery, which a
     literal-minded kid will take apart). Never name whose turn is next: the computer
     is the impartial one here, and a sibling must not look like the reason that time ended.
+  * Someone who locked the screen, switched users or walked off is logged out after away_logout minutes, so
+    their programs don't stay open for hours. If their desktop is still showing, a card warns them first.
   * It writes the result to a state file that the PAM check (`pam-check`, run by pam_exec) reads to stop
     a kid with no time left from logging back in.
   * Offline it keeps counting locally and enforces from the last numbers it got (or the plain weekday/
@@ -51,7 +53,7 @@ Usage:
                                             (info soon urgent final over1 over2 over3 bonus)
 
 Config: /etc/parentslop-screentime.conf (key = value): server, token, group, tick, report_every,
-count_idle, offline (enforce | open), banner_seconds, sounds, cards, nag_every, auto_update.
+count_idle, offline (enforce | open), banner_seconds, sounds, cards, nag_every, away_logout, auto_update.
 """
 
 import ast
@@ -74,7 +76,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = "11"
+VERSION = "12"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # sounds and icons, readable by the kids
@@ -95,11 +97,13 @@ DEFAULT_CONF = {
     "cards": True,          # big cards drawn by our GNOME extension (False = normal notifications)
     "auto_update": True,    # install newer signed versions from the server
     "nag_every": 300,       # nag mode: seconds between reminders while they play on
+    "away_logout": 30,      # log them out after this many minutes locked, switched away or idle (0 = never)
 }
 TURNS_OFFLINE = 10 * 60     # stop enforcing turns after this long offline (only the server knows when they've recharged)
 OPEN_AFTER_OFFLINE = 15 * 60
 RELOGIN_NOTICE = 30         # seconds of warning for someone who gets back in after being logged out
 NAG_LAST_EVERY = 120        # seconds between reminders from the third on (or nag_every, if that's shorter)
+AWAY_NOTICE = 120           # seconds of warning before that, if their desktop is still showing
 WELCOME_DELAY = 8           # seconds after a login or unlock before saying how much time there is (the desktop is still starting)
 WELCOME_GIVE_UP = 30        # by then use a normal notification if cards still don't answer
 WELCOME_AGAIN = 10 * 60     # back after being away this long counts like a login
@@ -136,7 +140,7 @@ def load_conf(path=CONF_PATH):
                 k, v = (x.strip() for x in line.split("=", 1))
                 if k in ("tick", "report_every", "nag_every"):
                     conf[k] = max(1, int(v))
-                elif k == "banner_seconds":
+                elif k in ("banner_seconds", "away_logout"):
                     conf[k] = max(0, int(v))
                 elif k in ("count_idle", "auto_update", "sounds", "cards"):
                     conf[k] = v.lower() in ("1", "yes", "true", "on")
@@ -1706,6 +1710,7 @@ class Agent:
         self.last_present = None
         self.played_at = {}    # login -> when they were last at the computer, since they logged in
         self.welcome = {}      # login -> when they arrived, until we've told them how much time they have
+        self.away = {}         # login -> seconds since they were last at the computer (not counting while it's asleep)
         self.cards_on = set()  # logins whose GNOME has been told to load our extension
         self.dirty = True
 
@@ -1898,6 +1903,8 @@ class Agent:
             self.state["blocked"].pop(login, None)  # no longer managed: let them in
             self.state["states"].pop(login, None)
 
+        self._log_out_away(by_login, dt)
+
         for login, (nid, at) in list(self.state["close_at"].items()):
             if now >= at:
                 self.sys.close(login, nid)
@@ -1909,6 +1916,26 @@ class Agent:
         if self.dirty or int(now) % 30 < self.conf["tick"]:
             save_state(self.state, self.state_path)
             self.dirty = False
+
+    def _log_out_away(self, by_login, dt):
+        """Log out whoever left without logging out. Applies in every mode: nobody is there to be interrupted."""
+        limit = self.conf["away_logout"] * 60
+        away = {}
+        for login in self.managed():
+            ss = [s for s in by_login.get(login, []) if s.state != "closing"]
+            if not limit or not ss or any(s.on_screen(self.conf["count_idle"]) for s in ss):
+                continue
+            before = self.away.get(login, 0)
+            away[login] = gone = before + dt
+            if gone >= limit:
+                log(f"{login} has been away for {fmt_duration(gone)}")
+                del away[login]  # if it doesn't work, not again right away
+                self.sys.terminate(login)
+            elif before < limit - AWAY_NOTICE <= gone and any(s.active and not s.locked for s in ss):
+                # Perhaps they're there after all, watching or playing something GNOME can't tell is in use.
+                self._notify(login, "Are you still there?", f"You'll be logged out in {fmt_duration(limit - gone)}. "
+                             "Move the mouse to stay logged in.", "soon", "clock")
+        self.away = away
 
     def _set(self, key, login, value):
         if value is None:

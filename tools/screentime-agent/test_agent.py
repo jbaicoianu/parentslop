@@ -330,6 +330,49 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.sys.closed, [])
         self.assertEqual(len(self.sys.on_screen), 1)
 
+    # --- walked away without logging out ---
+
+    def test_logged_out_after_being_away(self):
+        self.api.people["en"].update(weekday=240, mode="nag")
+        for gone in (dict(locked=True), dict(active=False), dict(idle=True), dict(active=False, locked=True, idle=True)):
+            with self.subTest(gone):
+                self.sys.terminated.clear()
+                self.sys.current = [sess("en")]
+                self.run_for(60)
+                self.sys.notes.clear()
+                self.sys.current = [sess("en", **gone)]
+                self.run_for(29 * 60)
+                self.assertEqual(self.sys.terminated, [])
+                self.assertEqual(self.titles(), ["Are you still there?"] if gone == dict(idle=True) else [],
+                                 "a warning only if they could see it")
+                self.run_for(70)
+                self.assertEqual(self.sys.terminated, ["en"], "once")
+
+    def test_coming_back_starts_the_away_time_over(self):
+        self.api.people["en"].update(weekday=240, mode="nag")
+        self.agent.tick()
+        for _ in range(3):
+            self.sys.current = [sess("en", locked=True)]
+            self.run_for(29 * 60)
+            self.sys.current = [sess("en")]
+            self.run_for(10)
+        self.run_for(40 * 60)
+        self.assertEqual(self.sys.terminated, [], "nor while they're using it")
+
+    def test_away_time_leaves_out_sleep_other_accounts_and_can_be_off(self):
+        self.api.people["en"].update(weekday=240, mode="nag")
+        self.sys.current = [sess("en", locked=True), sess("bai", sid="9", locked=True)]
+        self.run_for(60)
+        self.clock.t += 5 * 3600  # the computer slept
+        self.run_for(60)
+        self.assertEqual(self.sys.terminated, [])
+        self.run_for(40 * 60)
+        self.assertEqual(self.sys.terminated, ["en"], "only managed kids")
+        self.sys.terminated.clear()
+        self.agent.conf["away_logout"] = 0
+        self.run_for(60 * 60)
+        self.assertEqual(self.sys.terminated, [])
+
     # --- nag mode ---
 
     def test_nag_mode_reminds_but_never_logs_out_or_blocks(self):
