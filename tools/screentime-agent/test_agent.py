@@ -48,6 +48,7 @@ class FakeSystem:
         self.notes = []       # (login, title without its emoji, body, replace_id)
         self.looks = []       # (level, kind, minutes) of each note
         self.sounds = []      # levels played
+        self.cue = None       # what the last sound waits for
         self.has_cards = False
         self.cards = []       # (login, card, kind) shown as cards
         self.card_up = {}     # login -> the card on screen
@@ -76,8 +77,9 @@ class FakeSystem:
         self.on_screen[self._id] = login
         return self._id
 
-    def play(self, login, level):
+    def play(self, login, level, cue=None):
         self.sounds.append(level)
+        self.cue = cue
 
     def enable_cards(self, login):
         self.enabled.append(login)
@@ -85,6 +87,7 @@ class FakeSystem:
 
     def show_card(self, login, card, kind="timer", level=None):
         if self.has_cards:
+            self.early = bool(self.cue and self.cue.is_set())
             self.cards.append((login, card, kind))
             self.card_up[login] = card
         return self.has_cards
@@ -367,6 +370,12 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(self.sys.notes)
 
     # --- cards ---
+
+    def test_the_sound_waits_for_the_card(self):
+        for self.sys.has_cards in (True, False):
+            self.agent._notify("en", "minutes left", "", "info", minutes=5)
+            self.assertFalse(self.sys.early, "not before the card says so")
+            self.assertTrue(self.sys.cue.is_set(), "but always in the end")
 
     def test_cards_replace_notifications(self):
         self.sys.has_cards = True

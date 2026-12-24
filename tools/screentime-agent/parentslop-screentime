@@ -74,7 +74,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = "9"
+VERSION = "10"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # sounds and icons, readable by the kids
@@ -198,7 +198,7 @@ CARDS = {
 
 EXTENSION_ID = "screentime@parentslop.com"
 EXTENSION_META = {
-    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 2,
+    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 3,
     "description": "Shows screen time cards for the parentslop-screentime service.",
     "shell-version": ["45", "46", "47", "48", "49", "50"],
 }
@@ -233,7 +233,8 @@ const DISPLAY_FONT = 'Bowlby One, Ubuntu Bold';
 const TEXT_FONT = "font-family: Barlow Condensed, Ubuntu, sans-serif; font-weight: 700;";
 const BOX = 460, LEFT = -60, TOP = -100;      // the square that every part of a bird is drawn in
 const LEAD = 0.25;                            // seconds before it starts: time to load the pictures and start the sound
-const SOUND = 0.3;                            // when the call is usually heard
+const SOUND = 0.3;                            // when the call is heard
+const CUE = SOUND - 0.15;                     // when to tell the agent to play it (0.15: measured on a kids' computer)
 const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
 const part = (t, start, length) => clamp((t - start) / length);
 const mix = (a, b, p) => a + (b - a) * p;
@@ -694,15 +695,28 @@ export default class ScreenTimeExtension extends Extension {
         this._remove();
     }
 
-    Show(json) {
+    // Answers when it's time for the sound, which the agent then plays. How long a card takes to get going
+    // depends on the computer and the game, so a fixed delay can't keep the two together.
+    ShowAsync([json], invocation) {
+        const answer = (ok) => {
+            invocation?.return_value(new GLib.Variant('(b)', [ok]));
+            invocation = null;
+        };
         try {
             this._remove();
+            this._cue = () => answer(true);
             this._show(JSON.parse(json));
-            return true;
+            if (!this._timeline)
+                this._cue(); // nothing to wait for
+            else
+                this._timers.push(GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+                    this._cue?.(); // whatever happens, don't keep the agent waiting
+                    return GLib.SOURCE_CONTINUE;
+                }));
         } catch (e) {
             console.error(`screentime card: ${e}`);
+            answer(false);
             this._remove();
-            return false;
         }
     }
 
@@ -795,6 +809,8 @@ export default class ScreenTimeExtension extends Extension {
                 return;
             last = at;
             scene.update(at - start, leaving < 0 ? -1 : at - leaving);
+            if (at - start >= LEAD + CUE)
+                this._cue?.();
         };
         this._timeline = new Clutter.Timeline({actor: layer, duration: 3600000});
         this._timeline.connect('new-frame', step);
@@ -913,6 +929,8 @@ export default class ScreenTimeExtension extends Extension {
     }
 
     _remove() {
+        this._cue?.();
+        this._cue = null;
         this._timeline?.stop();
         this._timeline = null;
         this._scene = null;
@@ -1475,7 +1493,8 @@ class System:
             return ""
 
     def show_card(self, login, card, kind="timer", level=None):
-        """Show a card (see CARDS and EXTENSION_JS). False if their GNOME doesn't have the extension (yet)."""
+        """Show a card (see CARDS and EXTENSION_JS). False if their GNOME doesn't have the extension (yet).
+        Returns when it's time for the card's sound."""
         icon = self.media.glyph(kind)
         scene = self.media.scene(level) if level else None
         card = {**card, **({"icon": icon} if icon else {}), **({"scene": scene} if scene else {})}
@@ -1496,8 +1515,9 @@ class System:
         finally:
             self.ducker.lock.release()
 
-    def play(self, login, level):
-        """Play a level's sound in LOGIN's session, with other sound turned down, without holding up the caller."""
+    def play(self, login, level, cue=None):
+        """Play a level's sound in LOGIN's session, with other sound turned down, without holding up the caller.
+        With CUE (a threading.Event), everything is made ready but the sound waits for it."""
         prefix, path = self._as_user(login), self.media.sound(level)
         player = shutil.which("paplay") or shutil.which("pw-play")
         if not (prefix and path and player):
@@ -1509,6 +1529,8 @@ class System:
                     self.ducker.duck(login, prefix)
                 except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
                     log(f"can't turn other sound down: {e}")
+                if cue:
+                    cue.wait(10)
                 try:
                     r = subprocess.run(prefix + [player, path], capture_output=True, text=True, timeout=20)
                     if r.returncode != 0:
@@ -1900,11 +1922,15 @@ class Agent:
 
     def _notify(self, login, title, body, level, kind="timer", minutes=0, replace=True, bar=None, countdown=None):
         self.welcome.pop(login, None)  # this says it already
+        cue = threading.Event()
         if self.conf["sounds"]:
-            self.sys.play(login, level)
+            self.sys.play(login, level, cue)
         self._set("countdown", login, None)
-        if self.conf["cards"] and self._card(login, title, body, level, kind, minutes, bar, countdown):
-            return
+        try:
+            if self.conf["cards"] and self._card(login, title, body, level, kind, minutes, bar, countdown):
+                return  # it came back when the card was ready for its sound
+        finally:
+            cue.set()
         rid = self.state["notify_id"].get(login) if replace else None
         emoji, _, longer = LEVELS[level]
         if kind == "timer" and level != "final":
@@ -2161,12 +2187,14 @@ def main(argv):
         for level in samples if want == "all" else [want]:
             title, text, kind, minutes, bar = samples[level]
             agent.state["notify_id"].pop(login, None)
+            cue = threading.Event()
+            sound = system.play(login, level, cue) if conf["sounds"] else None
             card = conf["cards"] and agent._card(login, title, text, level, kind, minutes, bar, 60 if level == "final" else None)
+            cue.set()
             nid = None if card else system.notify(login, f"{LEVELS[level][0]} {title}", text, level=level, kind=kind, minutes=minutes)
             if not card and not nid:
                 print("failed (is that user logged in to a desktop?)")
                 return 1
-            sound = system.play(login, level) if conf["sounds"] else None
             print(f"sent {level} as a {'card' if card else 'normal notification'}", flush=True)
             time.sleep(6)
             system.hide_card(login) if card else system.close(login, nid)
