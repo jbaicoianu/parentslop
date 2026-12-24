@@ -5,6 +5,7 @@ Drives Agent with a fake clock, a fake logind/desktop (FakeSystem) and a fake Pa
 that keeps per-computer running totals the way the real one does.
 """
 
+import base64
 import importlib.machinery
 import importlib.util
 import json
@@ -82,7 +83,7 @@ class FakeSystem:
         self.enabled.append(login)
         return True
 
-    def show_card(self, login, card, kind="timer"):
+    def show_card(self, login, card, kind="timer", level=None):
         if self.has_cards:
             self.cards.append((login, card, kind))
             self.card_up[login] = card
@@ -338,7 +339,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.agent.state["states"]["en"], "over")
         over = lambda: sum(level.startswith("over") for level, _, _ in self.sys.looks)
         n = over()
-        self.assertIn(n, (6, 7), "a reminder every 5 minutes for 31 minutes")
+        self.assertIn(n, (12, 13), "two reminders 5 minutes apart, then one every 2 minutes, for 31 minutes")
         self.sys.current = [sess("en", idle=True)]
         self.run_for(20 * 60)
         self.assertEqual(over(), n, "no nagging an empty chair")
@@ -348,7 +349,7 @@ class AgentTest(unittest.TestCase):
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.run_for(46 * 60 + 16 * 60)
-        self.assertEqual(self.sys.sounds, ["bonus", "info", "info", "soon", "urgent", "final", "over1", "over2", "over3", "over3"])
+        self.assertEqual(self.sys.sounds, ["bonus", "info", "info", "soon", "urgent", "final", "over1", "over2", "over3", "over3", "over3", "over3"])
         self.assertEqual([m for _, kind, m in self.sys.looks if kind == "timer"], [45, 30, 15, 5, 1])
         self.api.bonus[("en", self.clock.date)] = 18 * 60
         self.run_for(65)
@@ -444,7 +445,7 @@ class AgentTest(unittest.TestCase):
         self.agent.tick()
         self.sys.current = [sess("en")]
         self.run_for(40)
-        self.assertEqual(self.titles(), ["That's all for today!"])
+        self.assertEqual(self.titles(), ["All done for the day!"])
         self.assertEqual(len(self.sys.notes), 1)
 
     def test_unknown_mode_is_nag(self):
@@ -712,7 +713,7 @@ class MediaTest(unittest.TestCase):
                 self.assertEqual(os.stat(media.sound(level)).st_mode & 0o777, 0o644, "the kids can read it")
                 with open(media.sound(level), "rb") as f, open(os.path.join(HERE, "sounds", f"{level}.ogg"), "rb") as src:
                     data = f.read()
-                    self.assertEqual(data, src.read(), "run sounds/embed.py")
+                    self.assertEqual(data, src.read(), "run embed.py")
                 self.assertTrue(data.startswith(b"OggS"))
                 rate = struct.unpack("<I", data[40:44])[0]
                 samples = struct.unpack("<q", data[data.rindex(b"OggS") + 6:][:8])[0]
@@ -722,6 +723,36 @@ class MediaTest(unittest.TestCase):
 
     def test_it_fits_in_an_update(self):
         self.assertLess(os.path.getsize(os.path.join(HERE, "parentslop-screentime")), pst.Updater.MAX_BYTES * 0.75)
+
+    def test_every_level_has_its_character(self):
+        with tempfile.TemporaryDirectory() as d:
+            media = pst.Media(d)
+            self.assertIsNone(media.scene("info"), "a simple card until the pictures are there")
+            media.make_birds()
+            for level in pst.LEVELS:
+                scene = media.scene(level)
+                self.assertLess(len(json.dumps(scene)), 20000)
+                self.assertEqual(scene["style"], "cutin" if "logout" in pst.CARDS[level] else "slash")
+                for part in scene["parts"]:
+                    ET.parse(part["file"])
+                    self.assertEqual(os.stat(part["file"]).st_mode & 0o777, 0o644, "the kids can read it")
+                moves = [p.get("move") for p in scene["parts"]]
+                self.assertEqual((moves.count("beak"), moves.count("mouth")), (4, 1))
+                data = base64.b64decode(pst.BIRDS[level])
+                length = struct.unpack("<q", data[data.rindex(b"OggS") + 6:][:8])[0] / struct.unpack("<I", data[40:44])[0]
+                self.assertTrue(all(0 <= a < b <= length for a, b in scene["calls"]), "the beak moves while the sound plays")
+
+    def test_fonts_are_installed_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(pst.shutil, "which", lambda name: None):
+                pst.install_fonts(os.path.join(d, "f"))
+                for name in pst.FONTS:
+                    path = os.path.join(d, "f", f"{name}.ttf")
+                    with open(path, "rb") as f, open(os.path.join(HERE, "fonts", f"{name}.ttf"), "rb") as src:
+                        self.assertEqual(f.read(), src.read(), "run embed.py")
+                    os.utime(path, (1, 1))
+                pst.install_fonts(os.path.join(d, "f"))
+                self.assertEqual(os.stat(path).st_mtime, 1, "left alone when it's there already")
 
     def test_icons_are_valid_svg(self):
         with tempfile.TemporaryDirectory() as d:

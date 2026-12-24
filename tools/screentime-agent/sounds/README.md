@@ -15,4 +15,4 @@ all dedicated to the public domain (CC0) by the people who made them. Cut, filte
 | `over3.ogg` | later reminders | California scrub jay, screams | https://www.inaturalist.org/observations/102358922 |
 
 The agent carries its own copy, because updates only replace that one file. After changing a clip here
-(Ogg Vorbis, mono, under 6 seconds, soft start), run `python3 sounds/embed.py`, then `release.sh`.
+(Ogg Vorbis, mono, under 6 seconds, soft start), run `python3 embed.py`, then `release.sh`.
