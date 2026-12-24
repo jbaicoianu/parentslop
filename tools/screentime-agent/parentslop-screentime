@@ -74,7 +74,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = "10"
+VERSION = "11"
 CONF_PATH = os.environ.get("PARENTSLOP_SCREENTIME_CONF", "/etc/parentslop-screentime.conf")
 STATE_PATH = os.environ.get("PARENTSLOP_SCREENTIME_STATE", "/var/lib/parentslop-screentime/state.json")
 MEDIA_DIR = os.path.join(os.path.dirname(STATE_PATH), "media")  # sounds and icons, readable by the kids
@@ -198,7 +198,7 @@ CARDS = {
 
 EXTENSION_ID = "screentime@parentslop.com"
 EXTENSION_META = {
-    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 3,
+    "uuid": EXTENSION_ID, "name": "ParentSlop screen time", "version": 4,
     "description": "Shows screen time cards for the parentslop-screentime service.",
     "shell-version": ["45", "46", "47", "48", "49", "50"],
 }
@@ -263,7 +263,6 @@ class Scene {
         this.unit = unit;
         this.c = {main: color(s.color, '#1f6fe0'), accent: color(s.accent, '#ffffff'), ink: color(c.ink, '#ffffff'), line: color(s.line, INK)};
         this.calls = (Array.isArray(s.calls) ? s.calls : []).slice(0, 60).map(([a, b]) => [Number(a) || 0, Number(b) || 0]);
-        this.again = (this.calls.length ? this.calls[this.calls.length - 1][1] : 3) + 1.4;
         this.random = 7;
         this.moves = [];     // functions of (seconds since the start, seconds since it began to leave or -1)
         this.cutin = s.style === 'cutin';
@@ -451,14 +450,14 @@ class Scene {
         return holder;
     }
 
-    // How far the beak is open (0-1): in time with the recording, then again without sound while the card is up.
+    // How far the beak is open (0-1): in time with the recording, which plays once.
     _call(t) {
         const s = t - SOUND;
         if (s < 0)
             return 0;
         let open = 0;
         for (const [a, b] of this.calls)
-            open = Math.max(open, Math.min(clamp((s % this.again - a) / 0.05), clamp((b - s % this.again) / 0.08)));
+            open = Math.max(open, Math.min(clamp((s - a) / 0.05), clamp((b - s) / 0.08)));
         return open;
     }
 
